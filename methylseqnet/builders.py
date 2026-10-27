@@ -680,10 +680,11 @@ class MultiBigWigLabelHandler(LabelHandler):
         else:
             self.counts_normalization = 1
  
-    def load_labels(self,source,start,end,bws,gc_content):
+    def _read_values(self,source,start,end,bws):
+        """Per-base values for each bigwig over [start,end), zero-padded off contig ends and nan -> 0."""
         values_list = []
         if (end - start)%self.label_bin_size != 0: # - 2*self.trim_off_ends
-            raise ValueError(f"Genomic region {source}:{start}-{end} cannot be evenly binned into bins of size {self.label_bin_size}.") 
+            raise ValueError(f"Genomic region {source}:{start}-{end} cannot be evenly binned into bins of size {self.label_bin_size}.")
         for bw in bws:
             self.chroms = bw.chroms()
             start_pad = max(-(start+self.trim_off_ends),0)
@@ -698,16 +699,9 @@ class MultiBigWigLabelHandler(LabelHandler):
                 values_list.append(np.nan_to_num(raw_values,nan=0.0))
             except Exception as e:
                 raise RuntimeError(f"Error in bigwig loading for {source}:{start}-{end}. contig length {self.chroms[source]}") from e
-        if self.combine_operation=='mean':
-            # Stack the arrays along a new axis (0) and compute the mean along this axis
-            stacked_values = np.stack(values_list, axis=0)
-            aggregated_values = np.mean(stacked_values, axis=0).reshape(-1,self.label_bin_size).mean(axis=1)
-        else:
-            raise NotImplementedError(f"No implementation for {self.combine_operation}.")
-        if self.normalize_gc:
-            # This may in future be replaced with a more sophisticated calculation
-            aggregated_values = aggregated_values/(gc_content + 0.1)
-        aggregated_values = aggregated_values/self.counts_normalization
+        return values_list
+
+    def _apply_clipping(self,aggregated_values):
         if self.binarize:
             return aggregated_values>self.threshold
         else:
@@ -718,8 +712,22 @@ class MultiBigWigLabelHandler(LabelHandler):
                                              aggregated_values)
                 return aggregated_values
             else:
-                return np.clip(a=self.scale*aggregated_values, a_min=0, a_max=self.clip)    
-            
+                return np.clip(a=self.scale*aggregated_values, a_min=0, a_max=self.clip)
+
+    def load_labels(self,source,start,end,bws,gc_content):
+        values_list = self._read_values(source,start,end,bws)
+        if self.combine_operation=='mean':
+            # Stack the arrays along a new axis (0) and compute the mean along this axis
+            stacked_values = np.stack(values_list, axis=0)
+            aggregated_values = np.mean(stacked_values, axis=0).reshape(-1,self.label_bin_size).mean(axis=1)
+        else:
+            raise NotImplementedError(f"No implementation for {self.combine_operation}.")
+        if self.normalize_gc:
+            # This may in future be replaced with a more sophisticated calculation
+            aggregated_values = aggregated_values/(gc_content + 0.1)
+        aggregated_values = aggregated_values/self.counts_normalization
+        return self._apply_clipping(aggregated_values)
+
     def load_labels_batch(self,sample_list,gc_content_list=None):
         bws = [pyBigWig.open(str(bigwig_file)) for bigwig_file in self.bigwig_files]
         if self.normalize_gc:
@@ -732,6 +740,100 @@ class MultiBigWigLabelHandler(LabelHandler):
             bw.close()
         # for region,label in zip(regions_list,labels):
         #     print(f'summary for {region}: min=',np.min(label),'max=',np.max(label),'mean',np.mean(label))
+        return labels
+
+@gin.register
+@gin.configurable
+class DepthCorrectedBigWigLabelHandler(MultiBigWigLabelHandler):
+    """
+    Like MultiBigWigLabelHandler, but corrects each bin for local read depth: the bin-mean signal is
+    divided by (bin-mean depth + depth_pseudocount), where depth is the per-base sum of the bigwigs listed
+    in depth_bigwig_files. This is intended for e.g. Fiber-seq accessible counts (hapN.acc.bw), where the
+    depth is acc + link + nuc (hapN.link.bw, hapN.nuc.bw).
+
+    depth_bigwig_files has one entry per bigwig in bigwig_files, each a list of the files to sum.
+
+    If normalize_counts_per is set, values are put in units of the uncorrected signal, so that the genome-wide
+    mean is comparable (it is N / genome_length for N=normalize_counts_per, as in MultiBigWigLabelHandler):
+        value = (signal / (depth + pseudocount)) * (N / genome_length) / p0,
+    where p0 = genome-wide sum(signal) / sum(depth). The pseudocount (default 1) keeps low-depth bins from
+    being inflated; zero-depth bins have zero signal and so remain zero.
+    """
+    def __init__(
+            self,
+            bigwig_files: list,
+            depth_bigwig_files: list,
+            label_bin_size: int,
+            depth_pseudocount: float = 1.0,
+            trim_off_ends: int = 0,
+            combine_operation='mean',
+            normalize_counts_per=None,
+            normalize_gc=False,
+            binarize=False,
+            threshold=5,
+            scale=1,
+            clip=1024,
+            soft_clip=True,
+            ):
+        if normalize_gc:
+            raise NotImplementedError("normalize_gc is not supported with depth correction.")
+        if combine_operation != 'mean':
+            raise NotImplementedError(f"No implementation for {combine_operation}.")
+        if not isinstance(depth_bigwig_files,list) or len(depth_bigwig_files)!=len(bigwig_files) \
+                or not all(isinstance(group,(list,tuple)) and len(group)>0 for group in depth_bigwig_files):
+            raise ValueError("depth_bigwig_files must be a list with one non-empty list of files per bigwig in bigwig_files.")
+        super().__init__(
+            bigwig_files=bigwig_files,
+            label_bin_size=label_bin_size,
+            trim_off_ends=trim_off_ends,
+            combine_operation=combine_operation,
+            normalize_counts_per=None, # the parent would normalize by the uncorrected signal total
+            normalize_gc=normalize_gc,
+            binarize=binarize,
+            threshold=threshold,
+            scale=scale,
+            clip=clip,
+            soft_clip=soft_clip,
+        )
+        self.normalize_counts_per = normalize_counts_per
+        self.depth_bigwig_files = [[str(f) for f in group] for group in depth_bigwig_files]
+        self.depth_pseudocount = depth_pseudocount
+        if normalize_counts_per is not None:
+            # bigwig header sumData is the sum of value*bases, the same total as the exact per-chromosome stats
+            def total(bigwig_file):
+                bw = pyBigWig.open(str(bigwig_file))
+                header_sum = bw.header()['sumData']
+                bw.close()
+                return header_sum
+            signal_total = sum(total(f) for f in bigwig_files)
+            depth_total = sum(total(f) for group in self.depth_bigwig_files for f in group)
+            bw = pyBigWig.open(str(bigwig_files[0]))
+            genome_length = sum(bw.chroms().values())
+            bw.close()
+            signal_fraction = signal_total / depth_total # p0
+            self.counts_normalization = signal_fraction * genome_length / normalize_counts_per
+
+    def load_labels(self,source,start,end,bws,gc_content,depth_bws):
+        signal = np.mean(self._read_values(source,start,end,bws),axis=0)
+        depth = np.mean(
+            [np.sum(self._read_values(source,start,end,group),axis=0) for group in depth_bws],
+            axis=0,
+        )
+        signal = signal.reshape(-1,self.label_bin_size).mean(axis=1)
+        depth = depth.reshape(-1,self.label_bin_size).mean(axis=1)
+        denominator = depth + self.depth_pseudocount
+        # zero-depth bins have no signal; keep them at zero even when depth_pseudocount=0
+        aggregated_values = np.divide(signal, denominator, out=np.zeros_like(signal), where=denominator>0)/self.counts_normalization
+        return self._apply_clipping(aggregated_values)
+
+    def load_labels_batch(self,sample_list,gc_content_list=None):
+        bws = [pyBigWig.open(str(bigwig_file)) for bigwig_file in self.bigwig_files]
+        depth_bws = [[pyBigWig.open(f) for f in group] for group in self.depth_bigwig_files]
+        try:
+            labels = [self.load_labels(**sample,bws=bws,gc_content=None,depth_bws=depth_bws) for sample in sample_list]
+        finally:
+            for bw in bws + [bw for group in depth_bws for bw in group]:
+                bw.close()
         return labels
 
 @gin.register
@@ -1040,8 +1142,6 @@ class MultiMethylAtacCageAtlases(MultimethylMultitaskIOHandler):
             match_file,       
             label_bin_size,
             label_num_bins,
-            atac_scaling: float=2,
-            cage_scaling: float=128,
             atac_clip: float=32,
             cage_clip: float=384,
             merge_labels: bool=True,
@@ -1324,6 +1424,8 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
             normalize_phased_to_unphased_counts: bool=False,
             phase_normalization_pseudocount: float=0.1,
             normalize_label_counts: bool=False,
+            fiberseq_handler_cls = MultiBigWigLabelHandler,
+            fiberseq_depth_files_by_phase: list[list[str]] | None = None,
     ):
         assert len(methylation_files_by_phase)==len(fiberseq_files_by_phase)==len(rna_files_by_phase), \
             "The number of phases must be the same for methylation, fiber-seq, and RNA-seq data."
@@ -1347,16 +1449,24 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
             MultiFileCpGHandler(cpg_files = [cpg_file], **kwargs_by_data_type['methylation'])
             for cpg_file in methylation_files_by_phase
             ]
+        if fiberseq_depth_files_by_phase is not None:
+            assert len(fiberseq_depth_files_by_phase)==len(fiberseq_files_by_phase), \
+                "fiberseq_depth_files_by_phase must have one list of depth files per phase."
+            # one depth group (e.g. acc, link, nuc files) per phase-specific fiber-seq bigwig
+            fiberseq_depth_kwargs = [{'depth_bigwig_files':[list(depth_files)]} for depth_files in fiberseq_depth_files_by_phase]
+        else:
+            fiberseq_depth_kwargs = [{} for _ in fiberseq_files_by_phase]
         self.fiber_label_handlers = [
-            MultiBigWigLabelHandler(
+            fiberseq_handler_cls(
                 bigwig_files = [bigwig_file],
                 label_bin_size=label_bin_size,
                 normalize_gc=False,
                 binarize=False,
                 threshold=None,
+                **depth_kwargs,
                 **kwargs_by_data_type['fiberseq'],
             )
-            for bigwig_file in fiberseq_files_by_phase
+            for bigwig_file,depth_kwargs in zip(fiberseq_files_by_phase,fiberseq_depth_kwargs)
         ]
         self.rna_label_handlers = [
             rna_handler_cls(
