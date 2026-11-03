@@ -38,8 +38,8 @@ class PreprocessingPipeline:
         self.dataset_writer_class = dataset_writer_class
         self.samples_per_batch = samples_per_batch
         self.output_directory = output_directory
-        if not os.path.exists(output_directory):
-            os.makedirs(output_directory)
+        # exist_ok because parallel array tasks can race to create the same output directory
+        os.makedirs(output_directory, exist_ok=True)
 
     def create_sample_batches(self):
         """
@@ -256,7 +256,8 @@ def preprocess_datasets():
     pipeline = PreprocessingPipeline()
     
     # Run the pipeline with the specified subset
-    cores_avail = multiprocessing.cpu_count()
+    # multiprocessing.cpu_count() is the node's logical CPU count, which can exceed what the scheduler allocated to this job
+    cores_avail = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else multiprocessing.cpu_count()
     if args.sequential:
         cores=1
     else:

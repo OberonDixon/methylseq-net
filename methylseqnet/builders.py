@@ -1399,22 +1399,36 @@ class MultiMethylAtacCageAtlases(MultimethylMultitaskIOHandler):
 @gin.configurable
 class PhasedFiberRNA(MultimethylMultitaskIOHandler):
     """
-    This IOHandler can map from phased CpG methylation to phased Fiber-seq and RNA-seq
+    This IOHandler maps from (optionally phased) CpG methylation to (optionally phased) Fiber-seq and
+    RNA-seq tracks for one or more cell lines.
 
     Phasing is handled along the variants axis of the dataset, which is of shape
-    (num_samples, num_variants, num_channels, length) for sequence and label tracks
-    and (num_samples, num_variants, num_states, 3, length) for methylation
+    (num_samples, num_variants, num_tracks, length) for label tracks and
+    (num_samples, num_variants, num_cell_lines, 3, length) for methylation. Unphased data is
+    num_phases = 1. The sequence is shared by all cell lines, so sequence_files_by_phase has one
+    file per phase.
+
+    Cell lines are defined in a tab-separated cell_lines_tsv with a header row and columns:
+        cell_line            name of the cell line
+        methylation_files    CpG methylation file per phase, phases separated by ';'
+        fiberseq_files       Fiber-seq bigwig per phase, phases separated by ';'; None to omit the task
+        fiberseq_depth_files with fiberseq_handler_cls=DepthCorrectedBigWigLabelHandler only: the depth
+                             bigwigs per phase, phases separated by ';' and files within a phase by ','
+        rna_files            RNA bedgz per phase, phases separated by ';'; None to omit the task
+        unphased_rna_file    unphased RNA bedgz used for normalize_phased_to_unphased_counts; None if no RNA
+    'None' or an empty cell means not provided. Blank lines and lines starting with '#' are skipped.
+    Every cell line gets a methylation state, and a Fiber-seq and/or RNA track unless omitted; an omitted
+    task has no track at all (rather than a masked one). Tracks are ordered by cell line, Fiber-seq then RNA.
     """
+    TSV_COLUMNS = ['cell_line','methylation_files','fiberseq_files','fiberseq_depth_files','rna_files','unphased_rna_file']
+
     def __init__(
             self,
             sequence_files_by_phase,
-            methylation_files_by_phase,
-            fiberseq_files_by_phase,
-            rna_files_by_phase,     
+            cell_lines_tsv,
             label_bin_size,
             label_num_bins,
             rna_handler_cls = BamCovLabelHandler,
-            unphased_rna_file: list[str] = [],
             kwargs_by_data_type: dict = {
                 'methylation': {'binarize':False,'threshold':None, 'extend_cpg_sites':True,'cpg_values_rescale':0.01},
                 'fiberseq': {'normalize_counts_per':1e9,'scale':2, 'clip':32},
@@ -1425,82 +1439,159 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
             phase_normalization_pseudocount: float=0.1,
             normalize_label_counts: bool=False,
             fiberseq_handler_cls = MultiBigWigLabelHandler,
-            fiberseq_depth_files_by_phase: list[list[str]] | None = None,
     ):
-        assert len(methylation_files_by_phase)==len(fiberseq_files_by_phase)==len(rna_files_by_phase), \
-            "The number of phases must be the same for methylation, fiber-seq, and RNA-seq data."
         self.max_chunks_in_mem = max_chunks_in_mem
         self.label_num_bins = label_num_bins
         self.label_bin_size = label_bin_size
         self.normalize_phased_to_unphased_counts = normalize_phased_to_unphased_counts
         self.phase_normalization_pseudocount = phase_normalization_pseudocount
 
+        self.num_phases = len(sequence_files_by_phase)
+        cell_lines = self._parse_cell_lines_tsv(cell_lines_tsv, self.num_phases)
+        self.cell_line_names = [cell_line['cell_line'] for cell_line in cell_lines]
+
         if self.normalize_phased_to_unphased_counts:
-            assert unphased_rna_file!=[], "An unphased RNA BAM file must be provided for normalization."
             phased_rna_kwargs = kwargs_by_data_type['rna'].copy()
             phased_rna_kwargs['normalize_counts_per'] = None
         else:
             phased_rna_kwargs = kwargs_by_data_type['rna']
+        genome_names = ','.join([Path(fasta).name for fasta in sequence_files_by_phase])
+
         self.sequence_handlers = [
             SingleFastaHandler(ref_genome=sequence_file)
             for sequence_file in sequence_files_by_phase
         ]
-        self.cpg_handlers = [
-            MultiFileCpGHandler(cpg_files = [cpg_file], **kwargs_by_data_type['methylation'])
-            for cpg_file in methylation_files_by_phase
+        # Per cell line, per phase handlers. Tracks (Fiber-seq, RNA) are None if omitted for a cell line.
+        self.cpg_handlers = []
+        self.fiber_label_handlers = []
+        self.rna_label_handlers = []
+        self.unphased_rna_loaders = []
+        self.io_mappings_list = []
+        channel = 0
+        for cell_type, cell_line in enumerate(cell_lines):
+            methylation_files = cell_line['methylation_files']
+            self.cpg_handlers.append([
+                MultiFileCpGHandler(cpg_files = [cpg_file], **kwargs_by_data_type['methylation'])
+                for cpg_file in methylation_files
+            ])
+            methylation_names = tuple(Path(methylation_file).name for methylation_file in methylation_files)
+
+            fiberseq_files = cell_line['fiberseq_files']
+            if fiberseq_files is not None:
+                if cell_line['fiberseq_depth_files'] is None and issubclass(fiberseq_handler_cls, DepthCorrectedBigWigLabelHandler):
+                    raise ValueError(f"Cell line {self.cell_line_names[cell_type]}: {fiberseq_handler_cls.__name__} requires fiberseq_depth_files in {cell_lines_tsv}.")
+                if cell_line['fiberseq_depth_files'] is not None:
+                    # one depth group (e.g. acc, link, nuc files) per phase-specific fiber-seq bigwig
+                    fiberseq_depth_kwargs = [{'depth_bigwig_files':[depth_files]} for depth_files in cell_line['fiberseq_depth_files']]
+                else:
+                    fiberseq_depth_kwargs = [{} for _ in fiberseq_files]
+                self.fiber_label_handlers.append([
+                    fiberseq_handler_cls(
+                        bigwig_files = [bigwig_file],
+                        label_bin_size=label_bin_size,
+                        normalize_gc=False,
+                        binarize=False,
+                        threshold=None,
+                        **depth_kwargs,
+                        **kwargs_by_data_type['fiberseq'],
+                    )
+                    for bigwig_file,depth_kwargs in zip(fiberseq_files,fiberseq_depth_kwargs)
+                ])
+                self.io_mappings_list.append({
+                    'channel':channel,
+                    'cell_type':cell_type,
+                    'data_type':'Fiber-seq',
+                    'genome':genome_names,
+                    'methylation_files':methylation_names,
+                    'label_files':tuple(Path(fiberseq_file).name for fiberseq_file in fiberseq_files),
+                })
+                channel += 1
+            else:
+                self.fiber_label_handlers.append(None)
+
+            rna_files = cell_line['rna_files']
+            if rna_files is not None:
+                self.rna_label_handlers.append([
+                    rna_handler_cls(
+                        [rna_file],
+                        label_bin_size = label_bin_size,
+                        **phased_rna_kwargs,
+                    )
+                    for rna_file in rna_files
+                ])
+                self.unphased_rna_loaders.append(
+                    rna_handler_cls(
+                        [cell_line['unphased_rna_file']],
+                        label_bin_size = label_bin_size,
+                        **kwargs_by_data_type['rna'],
+                    ) if self.normalize_phased_to_unphased_counts else None
+                )
+                self.io_mappings_list.append({
+                    'channel':channel,
+                    'cell_type':cell_type,
+                    'data_type':'RNA-seq',
+                    'genome':genome_names,
+                    'methylation_files':methylation_names,
+                    'label_files':tuple(Path(rna_file).name for rna_file in rna_files),
+                })
+                channel += 1
+            else:
+                self.rna_label_handlers.append(None)
+                self.unphased_rna_loaders.append(None)
+        self.num_cell_lines = len(cell_lines)
+        self.num_tracks = channel
+        if self.num_tracks == 0:
+            raise ValueError(f"{cell_lines_tsv} defines no Fiber-seq or RNA tasks.")
+
+    @classmethod
+    def _parse_cell_lines_tsv(cls, cell_lines_tsv, num_phases):
+        """Parse and validate the cell lines TSV into a list of dicts of per-phase file lists (or None)."""
+        def split_field(value, cell_line, column, per_phase_sep=';'):
+            value = value.strip()
+            if value in ('','None'):
+                return None
+            return [phase_value.strip() for phase_value in value.split(per_phase_sep)]
+        cell_lines = []
+        with open(cell_lines_tsv) as f:
+            lines = [line.rstrip('\n') for line in f if line.strip() and not line.startswith('#')]
+        header = lines[0].split('\t')
+        if header != cls.TSV_COLUMNS:
+            raise ValueError(f"{cell_lines_tsv} header must be {cls.TSV_COLUMNS}, got {header}.")
+        for line in lines[1:]:
+            fields = line.split('\t')
+            if len(fields) != len(cls.TSV_COLUMNS):
+                raise ValueError(f"{cell_lines_tsv}: expected {len(cls.TSV_COLUMNS)} tab-separated fields, got {len(fields)} in: {line}")
+            row = dict(zip(cls.TSV_COLUMNS, fields))
+            name = row['cell_line'].strip()
+            cell_line = {'cell_line':name}
+            for column in ('methylation_files','fiberseq_files','rna_files'):
+                cell_line[column] = split_field(row[column], name, column)
+            depth_files = split_field(row['fiberseq_depth_files'], name, 'fiberseq_depth_files')
+            cell_line['fiberseq_depth_files'] = None if depth_files is None else [
+                [depth_file.strip() for depth_file in phase_files.split(',')] for phase_files in depth_files
             ]
-        if fiberseq_depth_files_by_phase is not None:
-            assert len(fiberseq_depth_files_by_phase)==len(fiberseq_files_by_phase), \
-                "fiberseq_depth_files_by_phase must have one list of depth files per phase."
-            # one depth group (e.g. acc, link, nuc files) per phase-specific fiber-seq bigwig
-            fiberseq_depth_kwargs = [{'depth_bigwig_files':[list(depth_files)]} for depth_files in fiberseq_depth_files_by_phase]
-        else:
-            fiberseq_depth_kwargs = [{} for _ in fiberseq_files_by_phase]
-        self.fiber_label_handlers = [
-            fiberseq_handler_cls(
-                bigwig_files = [bigwig_file],
-                label_bin_size=label_bin_size,
-                normalize_gc=False,
-                binarize=False,
-                threshold=None,
-                **depth_kwargs,
-                **kwargs_by_data_type['fiberseq'],
-            )
-            for bigwig_file,depth_kwargs in zip(fiberseq_files_by_phase,fiberseq_depth_kwargs)
-        ]
-        self.rna_label_handlers = [
-            rna_handler_cls(
-                [rna_file],
-                label_bin_size = label_bin_size,
-                **phased_rna_kwargs,
-            )
-            for rna_file in rna_files_by_phase
-        ]
-        self.unphased_rna_loader = rna_handler_cls(
-            [unphased_rna_file],
-            label_bin_size = label_bin_size,
-            **kwargs_by_data_type['rna'],
-        )
-        self.num_phases = len(methylation_files_by_phase)
-        self.num_tracks = 2
-        self.io_mappings_list = [
-            {
-                'channel':0,
-                'cell_type':0,
-                'data_type':'Fiber-seq',
-                'genome':','.join([Path(fasta).name for fasta in sequence_files_by_phase]),
-                'methylation_files':tuple(Path(methylation_file).name for methylation_file in methylation_files_by_phase),
-                'label_files':tuple(Path(fiberseq_file).name for fiberseq_file in fiberseq_files_by_phase),
-            },
-            {
-                'channel':1,
-                'cell_type':0,
-                'data_type':'RNA-seq',
-                'genome':','.join([Path(fasta).name for fasta in sequence_files_by_phase]),
-                'methylation_files':tuple(Path(methylation_file).name for methylation_file in methylation_files_by_phase),
-                'label_files':tuple(Path(rna_file).name for rna_file in rna_files_by_phase),
-            },
-        ]
+            unphased = row['unphased_rna_file'].strip()
+            cell_line['unphased_rna_file'] = None if unphased in ('','None') else unphased
+
+            if cell_line['methylation_files'] is None:
+                raise ValueError(f"Cell line {name}: methylation_files is required.")
+            for column in ('methylation_files','fiberseq_files','fiberseq_depth_files','rna_files'):
+                if cell_line[column] is not None and len(cell_line[column]) != num_phases:
+                    raise ValueError(
+                        f"Cell line {name}: {column} has {len(cell_line[column])} phase(s) but "
+                        f"sequence_files_by_phase has {num_phases}. Provide one entry per phase, separated by ';'."
+                    )
+            if cell_line['fiberseq_depth_files'] is not None and cell_line['fiberseq_files'] is None:
+                raise ValueError(f"Cell line {name}: fiberseq_depth_files provided without fiberseq_files.")
+            if cell_line['rna_files'] is None and cell_line['unphased_rna_file'] is not None:
+                raise ValueError(f"Cell line {name}: unphased_rna_file provided without rna_files.")
+            cell_lines.append(cell_line)
+        if not cell_lines:
+            raise ValueError(f"{cell_lines_tsv} contains no cell lines.")
+        names = [cell_line['cell_line'] for cell_line in cell_lines]
+        if len(set(names)) != len(names):
+            raise ValueError(f"{cell_lines_tsv} has duplicate cell_line names.")
+        return cell_lines
 
     def process_batch(
         self,
@@ -1509,76 +1600,70 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
         dataset_writer,
         lock,
     ):
+        num_samples = len(sample_list)
+        # methylation_phases_list[phase][cell_line][sample] -> (length, 3)
         onehot_dna_phases_list = []
-        fiber_phases_list = []   
-        rna_phases_list = []   
-
+        methylation_phases_list = []
         for phase in range(self.num_phases):
             sequence_list = self.sequence_handlers[phase].load_sequence_batch(sample_list)
-            methylation_fractions_list,valid_cpgs_list = self.cpg_handlers[phase].load_cpg_batch(sample_list)
-            onehot_dna_phases_list.append(
-                [
+            onehot_dna_phases_list.append([one_hot_encode_dna(dna_strand=sequence)[:,0:4] for sequence in sequence_list])
+            methylation_cell_lines_list = []
+            for cell_line_idx in range(self.num_cell_lines):
+                methylation_fractions_list,valid_cpgs_list = self.cpg_handlers[cell_line_idx][phase].load_cpg_batch(sample_list)
+                methylation_cell_lines_list.append([
                     one_hot_encode_dna(
                         dna_strand=sequence,
                         cpg_methylation=cpg,
-                        valid_cpgs=valid_cpgs) for 
-                                    sequence,cpg,valid_cpgs in zip(
-                                        sequence_list,
-                                        methylation_fractions_list,
-                                        valid_cpgs_list
-                    )
-                ]
-            )
-            fiber_phases_list.append(self.fiber_label_handlers[phase].load_labels_batch(sample_list))
-            rna_phases_list.append(self.rna_label_handlers[phase].load_labels_batch(sample_list))
+                        valid_cpgs=valid_cpgs)[:,4:]
+                    for sequence,cpg,valid_cpgs in zip(sequence_list,methylation_fractions_list,valid_cpgs_list)
+                ])
+            methylation_phases_list.append(methylation_cell_lines_list)
 
         sample_specifier_list = [
             f"{sample['source']}:{sample['start']}-{sample['end']}|all_tasks" 
             for sample in sample_list 
-            for _ in range(len(sequence_list)//len(sample_list))
         ]
 
         onehot_dna_list = [
-            np.stack([onehot_dna_phases_list[phase][sample_idx][:,0:4] for phase in range(self.num_phases)])
-            for sample_idx in range(len(sample_list))
+            np.stack([onehot_dna_phases_list[phase][sample_idx] for phase in range(self.num_phases)])
+            for sample_idx in range(num_samples)
         ]
+        # (num_phases, length, num_cell_lines, 3)
         methylation_info_list = [
-            np.stack([onehot_dna_phases_list[phase][sample_idx][:,4:] for phase in range(self.num_phases)])
-            for sample_idx in range(len(sample_list))
-        ]
-        fiber_list = [
-            np.stack([fiber_phases_list[phase][sample_idx] for phase in range(self.num_phases)])
-            for sample_idx in range(len(sample_list))
-        ]
-        if self.normalize_phased_to_unphased_counts:
-            unphased_rna_counts = np.array(self.unphased_rna_loader.load_labels_batch(sample_list))
-            # print("unphased cts",unphased_rna_counts.shape,np.sum(unphased_rna_counts,axis=1))
-            phased_counts = np.array([
-                np.stack([rna_phases_list[phase][sample_idx] for phase in range(self.num_phases)])
-                for sample_idx in range(len(sample_list))
+            np.stack([
+                np.stack([methylation_phases_list[phase][cell_line_idx][sample_idx] for cell_line_idx in range(self.num_cell_lines)], axis=1)
+                for phase in range(self.num_phases)
             ])
-            # print("phased cts",phased_counts.shape,np.sum(phased_counts,axis=2))
-            phased_sum = phased_counts.sum(axis=1)
-            # print("phased sum",np.mean(phased_sum[phased_sum>0]))
-            scaling_factor = unphased_rna_counts / (phased_sum + self.phase_normalization_pseudocount)
-            # print("scaling factor",scaling_factor.shape,scaling_factor[scaling_factor>0])
-            # print("phase 0 before scaling",phased_counts[:,0][scaling_factor>0])
-            # print("phase 1 before scaling",phased_counts[:,1][scaling_factor>0])
-            # print("phased sum before scaling",phased_sum[scaling_factor>0])
-            # print("unphased before scaling",unphased_rna_counts[scaling_factor>0])
-            normalized_phased_counts = phased_counts * scaling_factor[:, np.newaxis, :]
-            # print("cts scaling on avg",np.sum(normalized_phased_counts,axis=2)/np.sum(phased_counts,axis=2))
-            # print("scaled to",np.sum(unphased_rna_counts,axis=1),"equal now to",np.sum(normalized_phased_counts,axis=1).sum(axis=1))
-            # print("nonzero sites unphased|hp1|hp2:",np.sum(unphased_rna_counts>0),np.sum(normalized_phased_counts[:,0]>0),np.sum(normalized_phased_counts[:,1]>0))
-            rna_list = [normalized_phased_counts[i] for i in range(len(sample_list))]
-        else:
-            rna_list = [
-                np.stack([rna_phases_list[phase][sample_idx] for phase in range(self.num_phases)])
-                for sample_idx in range(len(sample_list))
-            ]
+            for sample_idx in range(num_samples)
+        ]
+
+        # tracks_list[track] -> list over samples of (num_phases, label_num_bins), in channel order
+        tracks_list = []
+        for cell_line_idx in range(self.num_cell_lines):
+            if self.fiber_label_handlers[cell_line_idx] is not None:
+                fiber_phases_list = [handler.load_labels_batch(sample_list) for handler in self.fiber_label_handlers[cell_line_idx]]
+                tracks_list.append([
+                    np.stack([fiber_phases_list[phase][sample_idx] for phase in range(self.num_phases)])
+                    for sample_idx in range(num_samples)
+                ])
+            if self.rna_label_handlers[cell_line_idx] is not None:
+                rna_phases_list = [handler.load_labels_batch(sample_list) for handler in self.rna_label_handlers[cell_line_idx]]
+                rna_list = [
+                    np.stack([rna_phases_list[phase][sample_idx] for phase in range(self.num_phases)])
+                    for sample_idx in range(num_samples)
+                ]
+                if self.normalize_phased_to_unphased_counts:
+                    unphased_rna_counts = np.array(self.unphased_rna_loaders[cell_line_idx].load_labels_batch(sample_list))
+                    phased_counts = np.array(rna_list)
+                    phased_sum = phased_counts.sum(axis=1)
+                    scaling_factor = unphased_rna_counts / (phased_sum + self.phase_normalization_pseudocount)
+                    normalized_phased_counts = phased_counts * scaling_factor[:, np.newaxis, :]
+                    rna_list = [normalized_phased_counts[i] for i in range(num_samples)]
+                tracks_list.append(rna_list)
+
         label_list = [
-            np.stack([fiber_list[sample_idx], rna_list[sample_idx]], axis=-1)
-            for sample_idx in range(len(sample_list))
+            np.stack([track[sample_idx] for track in tracks_list], axis=-1)
+            for sample_idx in range(num_samples)
         ]
         mask_list = [np.ones_like(labels,dtype=bool) for labels in label_list]
 
@@ -1591,6 +1676,7 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
                 label_list,
                 mask_list,
             )   
+
 @gin.register
 @gin.configurable
 class MultiFastaSequenceOnly(MultimethylMultitaskIOHandler):
