@@ -1348,7 +1348,7 @@ class MultiMethylAtacCageAtlases(MultimethylMultitaskIOHandler):
                                     'channel':label_channel_index,
                                     'cell_type':celltype_index,
                                     'state_name':state_name,
-                                    'data_type':'ATAC-seq',
+                                    'data_type':'CAGE-seq',
                                     'genome':sequence_handler.ref_genome,
                                     'methylation_files':methylation_names,
                                     'label_files':Path(cage_celltype_file).stem,
