@@ -38,6 +38,19 @@ class MultimethylMultitaskIOHandler:
     sample per genomic region, with both many methyl tracks and many label tracks corresponding to the io_mappings_list. 
     The mask out most tasks for a given sample, but can do so if appropriate. The forward pass of the 
     methylseq model will run once for each methylation track, and the tasks will be concatenated into an output tensor.
+
+    Subclasses populate io_mappings_list with one dict per label track (task), which is saved with the dataset.
+    Keys common to the implementations:
+        channel          index of the track in the label tensor
+        cell_type        integer index of the conditioning state (cell type or cell line) the track is conditioned
+                         on; it determines how the data is arranged and is used by the model. Despite the name it
+                         is an index, not a description of the cells.
+        state_name       human-readable name of the conditioning state, i.e. of the cells (or other biological
+                         sample or condition) whose methylation the track is conditioned on, at the specificity
+                         that the track's labels actually represent. A label only; not used by the model.
+        data_type        e.g. 'ATAC-seq', 'CAGE-seq', 'Fiber-seq', 'RNA-seq'
+        genome, methylation_files, label_files    source information, as file names or match substrings without
+                         directories (see each subclass)
     """
     def __init__(self, num_tracks=1, label_bin_size=128, **kwargs):
         self.num_tracks = num_tracks
@@ -1131,6 +1144,22 @@ class BamCovLabelHandler(LabelHandler):
 @gin.configurable
 class MultiMethylAtacCageAtlases(MultimethylMultitaskIOHandler):
     """
+    Builds ATAC-seq and CAGE-seq label tracks for methylation atlas cell types, matched across atlases by the
+    match_file, a tab-separated table with one row per methylation atlas cell type (one conditioning state each).
+    Columns are read by position, except State_Name, which is looked up by its header name:
+        0   Methylation_Atlas    substring(s) identifying the methylation file(s), comma-separated
+        1   ATAC_Atlas           substring(s) identifying the ATAC file(s), comma-separated
+        3,4 ATAC_scale/ATAC_clip, 6 CAGE_Atlas_Library, 8,9 CAGE_scale/CAGE_clip
+        State_Name               required, unique, human-readable full name of the conditioning state (e.g.
+                                 'Pancreatic alpha cell'). It is recorded in the 'state_name' column of the
+                                 io_mappings for every task of the row. It should be specific enough to describe
+                                 the methylation input and, where they differ, no more specific than the matched
+                                 ATAC/CAGE labels actually are. It is a label only: the integer 'cell_type'
+                                 io_mappings column (the conditioning state index) is what determines how the
+                                 data is arranged. The ATAC/CAGE match quality columns are not used here.
+    The 'label_files' io_mappings entry holds the match-file substrings when merge_labels is True, and the stem of
+    each matched file otherwise. Neither includes a directory.
+
     TODO: consider an option to preserve a fixed task structure rather than rebuilding each time
     """
     def __init__(
@@ -1176,9 +1205,20 @@ class MultiMethylAtacCageAtlases(MultimethylMultitaskIOHandler):
 
         with open(match_file) as f:
             lines = f.readlines()
+            header = [column.strip() for column in lines[0].split('\t')]
+            if 'State_Name' not in header:
+                raise ValueError(f"{match_file} has no State_Name column; found columns {header}.")
+            state_name_column = header.index('State_Name')
+            state_names_seen = set()
             for index,line in tqdm(enumerate(lines),desc='Identifying and setting scaling for input files',total=len(lines)):
                 if index>0: #first line is the headers
                     fields = line.split('\t')
+                    state_name = fields[state_name_column].strip().strip('"\'') if len(fields)>state_name_column else ''
+                    if state_name=='':
+                        raise ValueError(f"{match_file}: State_Name is required, but is empty in: {line.strip()}")
+                    if state_name in state_names_seen:
+                        raise ValueError(f"{match_file}: duplicate State_Name '{state_name}'.")
+                    state_names_seen.add(state_name)
                     methylation_names = fields[0].strip('"\'').split(',')
                     atac_names = fields[1].strip('"\'').split(',')
                     try:
@@ -1240,6 +1280,7 @@ class MultiMethylAtacCageAtlases(MultimethylMultitaskIOHandler):
                                 self.io_mappings_list.append({
                                     'channel':label_channel_index,
                                     'cell_type':celltype_index,
+                                    'state_name':state_name,
                                     'data_type':'ATAC-seq',
                                     'genome':sequence_handler.ref_genome,
                                     'methylation_files':methylation_names,
@@ -1261,6 +1302,7 @@ class MultiMethylAtacCageAtlases(MultimethylMultitaskIOHandler):
                                 self.io_mappings_list.append({
                                     'channel':label_channel_index,
                                     'cell_type':celltype_index,
+                                    'state_name':state_name,
                                     'data_type':'CAGE-seq',
                                     'genome':sequence_handler.ref_genome,
                                     'methylation_files':methylation_names,
@@ -1283,6 +1325,7 @@ class MultiMethylAtacCageAtlases(MultimethylMultitaskIOHandler):
                                 self.io_mappings_list.append({
                                     'channel':label_channel_index,
                                     'cell_type':celltype_index,
+                                    'state_name':state_name,
                                     'data_type':'ATAC-seq',
                                     'genome':sequence_handler.ref_genome,
                                     'methylation_files':methylation_names,
@@ -1304,6 +1347,7 @@ class MultiMethylAtacCageAtlases(MultimethylMultitaskIOHandler):
                                 self.io_mappings_list.append({
                                     'channel':label_channel_index,
                                     'cell_type':celltype_index,
+                                    'state_name':state_name,
                                     'data_type':'ATAC-seq',
                                     'genome':sequence_handler.ref_genome,
                                     'methylation_files':methylation_names,
@@ -1409,7 +1453,12 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
     file per phase.
 
     Cell lines are defined in a tab-separated cell_lines_tsv with a header row and columns:
-        cell_line            name of the cell line
+        state_name           human-readable name of the conditioning state (a cell line such as 'HepG2', a
+                             primary cell type, or any other sample or condition); must be unique. It is
+                             recorded in the 'state_name' column of the dataset's io_mappings so that tasks can
+                             be identified by name, which the file names alone do not reliably do. It is a label
+                             only, and unlike the integer 'cell_type' io_mappings column (the index of the
+                             conditioning state) it has no effect on how the data is arranged.
         methylation_files    CpG methylation file per phase, phases separated by ';'
         fiberseq_files       Fiber-seq bigwig per phase, phases separated by ';'; None to omit the task
         fiberseq_depth_files with fiberseq_handler_cls=DepthCorrectedBigWigLabelHandler only: the depth
@@ -1420,7 +1469,7 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
     Every cell line gets a methylation state, and a Fiber-seq and/or RNA track unless omitted; an omitted
     task has no track at all (rather than a masked one). Tracks are ordered by cell line, Fiber-seq then RNA.
     """
-    TSV_COLUMNS = ['cell_line','methylation_files','fiberseq_files','fiberseq_depth_files','rna_files','unphased_rna_file']
+    TSV_COLUMNS = ['state_name','methylation_files','fiberseq_files','fiberseq_depth_files','rna_files','unphased_rna_file']
 
     def __init__(
             self,
@@ -1448,7 +1497,7 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
 
         self.num_phases = len(sequence_files_by_phase)
         cell_lines = self._parse_cell_lines_tsv(cell_lines_tsv, self.num_phases)
-        self.cell_line_names = [cell_line['cell_line'] for cell_line in cell_lines]
+        self.state_names = [cell_line['state_name'] for cell_line in cell_lines]
 
         if self.normalize_phased_to_unphased_counts:
             phased_rna_kwargs = kwargs_by_data_type['rna'].copy()
@@ -1479,7 +1528,7 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
             fiberseq_files = cell_line['fiberseq_files']
             if fiberseq_files is not None:
                 if cell_line['fiberseq_depth_files'] is None and issubclass(fiberseq_handler_cls, DepthCorrectedBigWigLabelHandler):
-                    raise ValueError(f"Cell line {self.cell_line_names[cell_type]}: {fiberseq_handler_cls.__name__} requires fiberseq_depth_files in {cell_lines_tsv}.")
+                    raise ValueError(f"Cell line {self.state_names[cell_type]}: {fiberseq_handler_cls.__name__} requires fiberseq_depth_files in {cell_lines_tsv}.")
                 if cell_line['fiberseq_depth_files'] is not None:
                     # one depth group (e.g. acc, link, nuc files) per phase-specific fiber-seq bigwig
                     fiberseq_depth_kwargs = [{'depth_bigwig_files':[depth_files]} for depth_files in cell_line['fiberseq_depth_files']]
@@ -1500,6 +1549,7 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
                 self.io_mappings_list.append({
                     'channel':channel,
                     'cell_type':cell_type,
+                    'state_name':self.state_names[cell_type],
                     'data_type':'Fiber-seq',
                     'genome':genome_names,
                     'methylation_files':methylation_names,
@@ -1529,6 +1579,7 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
                 self.io_mappings_list.append({
                     'channel':channel,
                     'cell_type':cell_type,
+                    'state_name':self.state_names[cell_type],
                     'data_type':'RNA-seq',
                     'genome':genome_names,
                     'methylation_files':methylation_names,
@@ -1562,8 +1613,10 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
             if len(fields) != len(cls.TSV_COLUMNS):
                 raise ValueError(f"{cell_lines_tsv}: expected {len(cls.TSV_COLUMNS)} tab-separated fields, got {len(fields)} in: {line}")
             row = dict(zip(cls.TSV_COLUMNS, fields))
-            name = row['cell_line'].strip()
-            cell_line = {'cell_line':name}
+            name = row['state_name'].strip()
+            if name in ('','None'):
+                raise ValueError(f"{cell_lines_tsv}: state_name is required, but is empty in: {line}")
+            cell_line = {'state_name':name}
             for column in ('methylation_files','fiberseq_files','rna_files'):
                 cell_line[column] = split_field(row[column], name, column)
             depth_files = split_field(row['fiberseq_depth_files'], name, 'fiberseq_depth_files')
@@ -1588,9 +1641,9 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
             cell_lines.append(cell_line)
         if not cell_lines:
             raise ValueError(f"{cell_lines_tsv} contains no cell lines.")
-        names = [cell_line['cell_line'] for cell_line in cell_lines]
+        names = [cell_line['state_name'] for cell_line in cell_lines]
         if len(set(names)) != len(names):
-            raise ValueError(f"{cell_lines_tsv} has duplicate cell_line names.")
+            raise ValueError(f"{cell_lines_tsv} has duplicate state_name values.")
         return cell_lines
 
     def process_batch(

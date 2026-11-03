@@ -6,6 +6,8 @@ import warnings
 import pytest
 import multiprocessing
 import h5py
+import pandas as pd
+from io import StringIO
 
 import methylseqnet.preprocess as preprocess
 from methylseqnet.model import ConditionedSeqNN
@@ -46,3 +48,7 @@ def test_train_integration(config_file):
                 assert h5f['tracks'].shape[3] == expected_track_length, f"Tracks length mismatch in {output_file}"
                 assert h5f['tracks'].shape[2] == expected_num_tracks, f"Tracks channels dimension mismatch in {output_file}"
                 assert h5f['tracks'].shape[1] == expected_num_variants, f"Number of tracks variants mismatch in {output_file}"
+                # every task records the human-readable name of its conditioning state (an unused label, alongside the integer cell_type)
+                io_mappings_df = pd.read_csv(StringIO(h5f.attrs['io_mappings']), sep='\t')
+                assert 'state_name' in io_mappings_df.columns, f"state_name missing from io_mappings in {output_file}"
+                assert io_mappings_df['state_name'].notna().all(), f"Empty state_name in io_mappings in {output_file}"

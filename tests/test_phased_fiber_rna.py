@@ -24,6 +24,11 @@ def test_parse_multiple_cell_lines_with_omitted_tasks(tmp_path):
     assert c['fiberseq_files'] is None and c['fiberseq_depth_files'] is None
 
 
+def test_parse_reads_state_name(tmp_path):
+    path = write_tsv(tmp_path, ['HepG2', 'm1;m2', 'f1;f2', 'None', 'None', 'None'])
+    assert PhasedFiberRNA._parse_cell_lines_tsv(path, num_phases=2)[0]['state_name'] == 'HepG2'
+
+
 def test_parse_unphased(tmp_path):
     path = write_tsv(tmp_path, ['A', 'm', 'f', 'None', 'r', 'u'])
     assert PhasedFiberRNA._parse_cell_lines_tsv(path, num_phases=1)[0]['methylation_files'] == ['m']
@@ -34,6 +39,7 @@ def test_parse_unphased(tmp_path):
     ['A', 'None', 'f1;f2', 'None', 'None', 'None'],      # missing methylation
     ['A', 'm1;m2', 'None', 'a1;a2', 'None', 'None'],     # depth without fiberseq
     ['A', 'm1;m2', 'None', 'None', 'None', 'u'],         # unphased RNA without RNA
+    ['', 'm1;m2', 'f1;f2', 'None', 'None', 'None'],      # missing state_name
 ])
 def test_parse_rejects_invalid_rows(tmp_path, row):
     with pytest.raises(ValueError):

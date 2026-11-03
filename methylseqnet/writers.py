@@ -204,6 +204,8 @@ class MultiMethylWriter:
             num_variants: the number of variants per sample (e.g., haplotypes, epigenetic edits)
             mask: True if some tasks are masked out for some samples
             io_mappings_list: the task identification for each output task - what cell type, etc. This will be used to determine dataset shapes.
+                The 'channel' and 'cell_type' (conditioning state index) entries determine the dataset shapes; other entries,
+                including the human-readable 'state_name', are saved as-is in the file's io_mappings attribute.
         """
         # The length of the input sequence
         self.seq_length = seq_length
