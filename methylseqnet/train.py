@@ -50,7 +50,7 @@ def main(
     wandb_run_id = None,
     no_wandb = False,
     no_checkpoints = False,
-    no_haplotype_metrics = False,
+    haplotype_metrics = False,
     track_gradients_for_modules = [],
 ):
     """
@@ -68,7 +68,7 @@ def main(
             best-checkpoint will be used; this can't be overridden right now.
         no_wandb: if True, do not save WandB logs
         no_checkpoints: if True, do not save model checkpoints
-        no_haplotype_metrics: if True, disable haplotype-specific metrics logging during training
+        haplotype_metrics: if True, log haplotype-specific predictions and metrics (HaplotypedPredLogger) during training; off by default
     
     TODO: refactor logic for resume from requeue vs starting from a possibly-differently-configured checkpoint to increase clarity and who handles what
     """
@@ -201,7 +201,7 @@ Current epoch: {current_epoch+start_checkpoint_epoch}, target epoch: {target_epo
                         model_dir=model_dir,
                         no_checkpoints=no_checkpoints,
                         stage_name=stage_name,
-                        no_haplotype_metrics=no_haplotype_metrics,
+                        haplotype_metrics=haplotype_metrics,
                         starting_from_best=starting_from_best,
                         track_gradients_for_modules=track_gradients_for_modules,
                     ),
@@ -233,7 +233,7 @@ Current epoch: {current_epoch+start_checkpoint_epoch}, target epoch: {target_epo
                 model_dir=model_dir,
                 no_checkpoints=no_checkpoints,
                 stage_name=None,
-                no_haplotype_metrics=no_haplotype_metrics,
+                haplotype_metrics=haplotype_metrics,
                 starting_from_best=starting_from_best,
                 track_gradients_for_modules=track_gradients_for_modules,
             ),
@@ -258,7 +258,7 @@ def create_callbacks(
     model_dir,
     no_checkpoints=False,
     stage_name=None,
-    no_haplotype_metrics=False,
+    haplotype_metrics=False,
     starting_from_best=False,
     track_gradients_for_modules=[],
 ) -> list:
@@ -268,7 +268,7 @@ def create_callbacks(
         model_dir: directory where model checkpoints will be saved
         no_checkpoints: if True, do not create checkpoint callbacks
         stage_name: if provided, used to suffix the best-checkpoint filename
-        no_haplotype_metrics: if True, disable haplotype-specific metrics logging during training
+        haplotype_metrics: if True, log haplotype-specific predictions and metrics (HaplotypedPredLogger) during training; off by default
         starting_from_best: if True, reset best score tracking in ConditionalBestScoreReset callback
         track_gradients_for_modules: list of module names for which to log gradient norms
     """
@@ -297,7 +297,7 @@ def create_callbacks(
             reset_on_train_start=starting_from_best, # only reset if starting from a best checkpoint -> then we want the callback state reset
             )
         callbacks.extend([temp_checkpoint,best_val_checkpoint,reset_best_score])
-    if not no_haplotype_metrics:
+    if haplotype_metrics:
         try:
             from methylseqnet_repro.paths import genomes, pacbio_5mC_tracks, fiberseq_tracks, rna_tracks
             haplotyped_pred_logger_fiber = HaplotypedPredLogger(
@@ -335,8 +335,8 @@ def cli():
     parser.add_argument('--wandb-run-id', type=str, required=False, default=None, help='WandB run ID to resume. Use to continue curves from a previous run when starting from its checkpoint.')
     parser.add_argument('--no-wandb', action='store_true', help='Do not save WandB logs.')
     parser.add_argument('--no-checkpoints', action='store_true', help='Do not save model checkpoints.')
-    parser.add_argument('--no-haplotype-metrics', action='store_true', help='If set, enable haplotype-specific metrics logging during training.')
-    parser.add_argument('--track-gradients-for-modules', nargs='+', type=str, required=False, default=['embeddings_to_methyl_rep','embeddings_to_unconditional_seq_rep','embeddings_to_conditional_seq_rep','factorized_rep_to_output'], help='If provided, track gradients for the named module(s). Can be specified multiple times.')
+    parser.add_argument('--haplotype-metrics', action='store_true', help='Log haplotype-specific predictions, metrics and plots (GM12878 chrX regions) at the end of each validation epoch.')
+    parser.add_argument('--track-gradients-for-modules', nargs='+', type=str, required=False, default=[], help='Log gradient norms for the parameters whose names start with each given module name (off by default).')
     parser.add_argument('--seed', type=int, required=False, default=(int(time.time() * 1_000_000) + os.getpid()) % (2**32), help='Random seed for reproducibility.')
     parser.add_argument(
         "--logging-level",
@@ -375,7 +375,7 @@ def cli():
         wandb_run_id=args.wandb_run_id,
         no_wandb=args.no_wandb,
         no_checkpoints=args.no_checkpoints,
-        no_haplotype_metrics=args.no_haplotype_metrics,
+        haplotype_metrics=args.haplotype_metrics,
         track_gradients_for_modules=args.track_gradients_for_modules
     )
 

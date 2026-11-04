@@ -37,7 +37,7 @@ def test_train_predict_integration(config_file, monkeypatch):
             gpus='auto',
             batch_size=-1,
             max_epochs=1,
-            no_haplotype_metrics=False,
+            haplotype_metrics=True,
             track_gradients_for_modules=[
                 'embeddings_to_methyl_rep',
                 'embeddings_to_seq_rep',
