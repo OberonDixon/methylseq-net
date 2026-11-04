@@ -304,27 +304,33 @@ class HaplotypeDifferentialMetricsLogger(Callback):
     """
     Logs how well the difference between the two haplotypes is predicted, for each validation dataset whose batches
     have two haplotypes (two variants), separately for each data type. The tasks of a data type are combined as
-    described in HaplotypeDifferential, whose `min_counts` and `imbalance_threshold` are the parameters here. Batches
+    described in HaplotypeDifferential, whose `min_counts` and `imbalance_threshold` are the parameters here;
+    `min_counts_by_data_type` gives a different `min_counts` for some data types. The default threshold for RNA-seq is 32
+    because its labels are counts per billion averaged over the 128 bp bin: one read adds only 0.6 to 5 (by library depth), so with
+    5 the strong bins of the shallower libraries rest on one or two reads, whose haplotype is a coin flip. Batches
     with other numbers of variants take no part, so datasets without haplotypes log nothing. Masked positions take no
     part in any statistic. The values come from the predictions the validation step already makes, accumulated in
     running sums over all validation batches (pooled across ranks), so nothing is stored.
 
-    Logged at the end of each validation epoch, for each such dataset_key and data_type:
-        val/HaplotypeDifferentialPearson_across_dataset_<dataset_key>_<data_type>: the Pearson correlation between
+    Logged at the end of each validation epoch, for each such dataset_key and data_type, in the haplo group of the logger
+    (not in val, which these would crowd):
+        haplo/DifferentialPearson_across_dataset_<dataset_key>_<data_type>: the Pearson correlation between
             the true and the predicted differential (haplotype 1 minus haplotype 2), averaged over tasks.
-        val/HaplotypeStrongDifferentialSignAccuracy_across_dataset_<dataset_key>_<data_type>: for the positions
+        haplo/StrongDifferentialSignAccuracy_across_dataset_<dataset_key>_<data_type>: for the positions
             with strong allelic imbalance, the fraction with the predicted differential of the right sign.
-        val/HaplotypeStrongDifferentialBins_across_dataset_<dataset_key>_<data_type>: the number of such positions.
+        haplo/StrongDifferentialBins_across_dataset_<dataset_key>_<data_type>: the number of such positions.
     """
 
-    def __init__(self, min_counts=5, imbalance_threshold=0.5):
+    def __init__(self, min_counts=5, imbalance_threshold=0.5, min_counts_by_data_type={'RNA-seq': 32}):
         super().__init__()
         self.min_counts = min_counts
         self.imbalance_threshold = imbalance_threshold
+        self.min_counts_by_data_type = dict(min_counts_by_data_type)
         self.metrics = {}  # (dataset_key, data_type) -> HaplotypeDifferential
 
-    def _new_metric(self):
-        return HaplotypeDifferential(min_counts=self.min_counts, imbalance_threshold=self.imbalance_threshold)
+    def _new_metric(self, data_type):
+        min_counts = self.min_counts_by_data_type.get(data_type, self.min_counts)
+        return HaplotypeDifferential(min_counts=min_counts, imbalance_threshold=self.imbalance_threshold)
 
     def on_validation_epoch_start(self, train, pl_module):
         self.metrics = {}
@@ -342,7 +348,7 @@ class HaplotypeDifferentialMetricsLogger(Callback):
             if pl_module.data_types_subset is not None and data_type not in pl_module.data_types_subset:
                 continue
             channels = dataset_df[dataset_df['data_type'] == data_type]['channel'].tolist()
-            metric = self.metrics.setdefault((dataset_key, data_type), self._new_metric())
+            metric = self.metrics.setdefault((dataset_key, data_type), self._new_metric(data_type))
             metric.update(targets[..., channels, :], predictions[..., channels, :], mask[..., channels, :])
 
     def on_validation_epoch_end(self, train, pl_module):
@@ -350,12 +356,12 @@ class HaplotypeDifferentialMetricsLogger(Callback):
         pooled = {}
         for rank_metrics in gather_across_ranks({key: metric.cpu() for key, metric in self.metrics.items()}):
             for key, metric in rank_metrics.items():
-                pooled.setdefault(key, self._new_metric()).merge(metric)
+                pooled.setdefault(key, self._new_metric(key[1])).merge(metric)
         for (dataset_key, data_type), metric in sorted(pooled.items()):
             description = f"across_dataset_{dataset_key}_{data_type}"
-            pl_module.log(f"val/HaplotypeDifferentialPearson_{description}", metric.compute().item(), sync_dist=False)
-            pl_module.log(f"val/HaplotypeStrongDifferentialSignAccuracy_{description}", metric.strong_sign_accuracy, sync_dist=False)
-            pl_module.log(f"val/HaplotypeStrongDifferentialBins_{description}", float(metric.num_strong_bins), sync_dist=False)
+            pl_module.log(f"haplo/DifferentialPearson_{description}", metric.compute().item(), sync_dist=False)
+            pl_module.log(f"haplo/StrongDifferentialSignAccuracy_{description}", metric.strong_sign_accuracy, sync_dist=False)
+            pl_module.log(f"haplo/StrongDifferentialBins_{description}", float(metric.num_strong_bins), sync_dist=False)
 
 
 class GPUMemoryLogger(Callback):

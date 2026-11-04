@@ -162,9 +162,9 @@ def test_callback_logs_each_data_type_of_phased_datasets_only():
         {'dataset_key': ['atlas'] * 2, 'target': torch.rand(2, 1, 2, 120) * 10, 'mask': torch.ones(2, 1, 2, 120, dtype=torch.bool)},
         {'predictions': torch.rand(2, 1, 2, 120) * 10},
     )
-    run_epoch(HaplotypeDifferentialMetricsLogger(), module, batches[:1] + [unphased] + batches[1:])
-    expected_keys = {f'val/{metric}_across_dataset_phased_{data_type}'
-                     for metric in ('HaplotypeDifferentialPearson', 'HaplotypeStrongDifferentialSignAccuracy', 'HaplotypeStrongDifferentialBins')
+    run_epoch(HaplotypeDifferentialMetricsLogger(min_counts_by_data_type={}), module, batches[:1] + [unphased] + batches[1:])
+    expected_keys = {f'haplo/{metric}_across_dataset_phased_{data_type}'
+                     for metric in ('DifferentialPearson', 'StrongDifferentialSignAccuracy', 'StrongDifferentialBins')
                      for data_type in ('Fiber-seq', 'RNA-seq')}
     assert set(module.logged) == expected_keys                             # nothing for the unphased dataset
     for data_type, channels in (('Fiber-seq', [0, 1]), ('RNA-seq', [2, 3])):
@@ -173,30 +173,30 @@ def test_callback_logs_each_data_type_of_phased_datasets_only():
         m = torch.cat([b['mask'][:, :, channels] for b, _ in batches])
         flat = lambda x: x.permute(1, 2, 0, 3).reshape(2, len(channels), -1)
         r, accuracy, n = dense_reference(flat(t), flat(p), flat(m))
-        assert module.logged[f'val/HaplotypeDifferentialPearson_across_dataset_phased_{data_type}'] == pytest.approx(r, abs=1e-5)
-        assert module.logged[f'val/HaplotypeStrongDifferentialSignAccuracy_across_dataset_phased_{data_type}'] == pytest.approx(accuracy, abs=1e-6)
-        assert module.logged[f'val/HaplotypeStrongDifferentialBins_across_dataset_phased_{data_type}'] == n
+        assert module.logged[f'haplo/DifferentialPearson_across_dataset_phased_{data_type}'] == pytest.approx(r, abs=1e-5)
+        assert module.logged[f'haplo/StrongDifferentialSignAccuracy_across_dataset_phased_{data_type}'] == pytest.approx(accuracy, abs=1e-6)
+        assert module.logged[f'haplo/StrongDifferentialBins_across_dataset_phased_{data_type}'] == n
 
 
 def test_callback_respects_data_types_subset_and_epochs_are_independent():
     module = StubModule()
     module.data_types_subset = {'RNA-seq'}
-    callback = HaplotypeDifferentialMetricsLogger()
+    callback = HaplotypeDifferentialMetricsLogger(min_counts_by_data_type={})
     run_epoch(callback, module, [phased_batch(0)])
     assert all('RNA-seq' in key for key in module.logged) and len(module.logged) == 3
-    first = module.logged['val/HaplotypeStrongDifferentialBins_across_dataset_phased_RNA-seq']
+    first = module.logged['haplo/StrongDifferentialBins_across_dataset_phased_RNA-seq']
     run_epoch(callback, module, [phased_batch(1)])
     expected = HaplotypeDifferential()
     batch, outputs = phased_batch(1)
     expected.update(batch['target'][:, :, [2, 3]], outputs['predictions'][:, :, [2, 3]], batch['mask'][:, :, [2, 3]])
-    assert module.logged['val/HaplotypeStrongDifferentialBins_across_dataset_phased_RNA-seq'] == expected.num_strong_bins != first
+    assert module.logged['haplo/StrongDifferentialBins_across_dataset_phased_RNA-seq'] == expected.num_strong_bins != first
 
 
 def test_callback_parameters_are_passed_to_the_metric():
     strict, loose = StubModule(), StubModule()
-    run_epoch(HaplotypeDifferentialMetricsLogger(imbalance_threshold=0.95), strict, [phased_batch(2)])
-    run_epoch(HaplotypeDifferentialMetricsLogger(imbalance_threshold=0.2), loose, [phased_batch(2)])
-    key = 'val/HaplotypeStrongDifferentialBins_across_dataset_phased_Fiber-seq'
+    run_epoch(HaplotypeDifferentialMetricsLogger(imbalance_threshold=0.95, min_counts_by_data_type={}), strict, [phased_batch(2)])
+    run_epoch(HaplotypeDifferentialMetricsLogger(imbalance_threshold=0.2, min_counts_by_data_type={}), loose, [phased_batch(2)])
+    key = 'haplo/StrongDifferentialBins_across_dataset_phased_Fiber-seq'
     assert strict.logged[key] < loose.logged[key]
 
 
@@ -204,3 +204,19 @@ def test_callback_with_no_phased_batches_logs_nothing():
     module = StubModule()
     run_epoch(HaplotypeDifferentialMetricsLogger(), module, [])
     assert module.logged == {}
+
+
+def test_min_counts_can_differ_by_data_type_and_rna_defaults_to_a_higher_threshold():
+    batches = [phased_batch(seed) for seed in range(3)]
+    same, per_type, default = StubModule(), StubModule(), StubModule()
+    run_epoch(HaplotypeDifferentialMetricsLogger(min_counts=5, min_counts_by_data_type={}), same, batches)
+    run_epoch(HaplotypeDifferentialMetricsLogger(min_counts=5, min_counts_by_data_type={'RNA-seq': 9}), per_type, batches)
+    run_epoch(HaplotypeDifferentialMetricsLogger(), default, batches)       # the default: 5, but 32 for RNA-seq
+    bins = lambda module, data_type: module.logged[f'haplo/StrongDifferentialBins_across_dataset_phased_{data_type}']
+    assert bins(per_type, 'Fiber-seq') == bins(same, 'Fiber-seq') == bins(default, 'Fiber-seq')   # Fiber-seq keeps min_counts
+    assert bins(per_type, 'RNA-seq') < bins(same, 'RNA-seq')                                      # RNA-seq has its own threshold
+    expected = HaplotypeDifferential(min_counts=9)
+    for batch, outputs in batches:
+        expected.update(batch['target'][:, :, [2, 3]], outputs['predictions'][:, :, [2, 3]], batch['mask'][:, :, [2, 3]])
+    assert bins(per_type, 'RNA-seq') == expected.num_strong_bins
+    assert bins(default, 'RNA-seq') <= bins(per_type, 'RNA-seq')                                  # 32 is stricter than 9
