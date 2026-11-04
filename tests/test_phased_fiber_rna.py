@@ -18,19 +18,20 @@ def write_tsv(tmp_path, *rows):
 
 
 # columns: state_name, methylation_files, fiberseq_files, fiberseq_depth_files, rna_files, rna_depth_files,
-#          unphased_rna_file, unphased_rna_depth_files
+#          unphased_rna_file, unphased_rna_depth_files, unphased_fiberseq_file
 def test_parse_multiple_cell_lines_with_omitted_tasks(tmp_path):
     path = write_tsv(
         tmp_path,
-        ['A', 'm1;m2', 'f1;f2', 'a1,l1,n1;a2,l2,n2', 'r1;r2', 'a1,l1,n1;a2,l2,n2', 'u', 'x1,x2,x3'],
-        ['B', 'm1;m2', 'f1;f2', 'None', 'None', 'None', 'None', 'None'],
-        ['C', 'm1;m2', '', '', 'r1;r2', '', 'u', ''],
+        ['A', 'm1;m2', 'f1;f2', 'a1,l1,n1;a2,l2,n2', 'r1;r2', 'a1,l1,n1;a2,l2,n2', 'u', 'x1,x2,x3', 'fu'],
+        ['B', 'm1;m2', 'f1;f2', 'None', 'None', 'None', 'None', 'None', 'None'],
+        ['C', 'm1;m2', '', '', 'r1;r2', '', 'u', '', 'None'],
     )
     a, b, c = PhasedFiberRNA._parse_cell_lines_tsv(path, num_phases=2)
     assert a['fiberseq_depth_files'] == [['a1', 'l1', 'n1'], ['a2', 'l2', 'n2']]
     assert a['rna_files'] == ['r1', 'r2'] and a['unphased_rna_file'] == 'u'
     assert a['rna_depth_files'] == [['a1', 'l1', 'n1'], ['a2', 'l2', 'n2']]
     assert a['unphased_rna_depth_files'] == ['x1', 'x2', 'x3']  # one group, no phases
+    assert a['unphased_fiberseq_file'] == 'fu' and b['unphased_fiberseq_file'] is None and c['unphased_fiberseq_file'] is None
     assert b['rna_depth_files'] is None and c['rna_depth_files'] is None
     assert b['unphased_rna_depth_files'] is None and c['unphased_rna_depth_files'] is None
     assert b['rna_files'] is None and b['unphased_rna_file'] is None
@@ -38,25 +39,27 @@ def test_parse_multiple_cell_lines_with_omitted_tasks(tmp_path):
 
 
 def test_parse_reads_state_name(tmp_path):
-    path = write_tsv(tmp_path, ['HepG2', 'm1;m2', 'f1;f2', 'None', 'None', 'None', 'None', 'None'])
+    path = write_tsv(tmp_path, ['HepG2', 'm1;m2', 'f1;f2', 'None', 'None', 'None', 'None', 'None', 'None'])
     assert PhasedFiberRNA._parse_cell_lines_tsv(path, num_phases=2)[0]['state_name'] == 'HepG2'
 
 
 def test_parse_unphased(tmp_path):
-    path = write_tsv(tmp_path, ['A', 'm', 'f', 'None', 'r', 'd1,d2', 'u', 'None'])
+    path = write_tsv(tmp_path, ['A', 'm', 'f', 'None', 'r', 'd1,d2', 'u', 'None', 'None'])
     assert PhasedFiberRNA._parse_cell_lines_tsv(path, num_phases=1)[0]['methylation_files'] == ['m']
 
 
 @pytest.mark.parametrize('row', [
-    ['A', 'm1;m2', 'f1', 'None', 'r1;r2', 'None', 'u', 'None'],          # wrong number of phases
-    ['A', 'None', 'f1;f2', 'None', 'None', 'None', 'None', 'None'],      # missing methylation
-    ['A', 'm1;m2', 'None', 'a1;a2', 'None', 'None', 'None', 'None'],     # depth without fiberseq
-    ['A', 'm1;m2', 'None', 'None', 'None', 'None', 'u', 'None'],         # unphased RNA without RNA
-    ['', 'm1;m2', 'f1;f2', 'None', 'None', 'None', 'None', 'None'],      # missing state_name
-    ['A', 'm1;m2', 'None', 'None', 'None', 'd1;d2', 'None', 'None'],     # RNA depth without RNA
-    ['A', 'm1;m2', 'None', 'None', 'r1;r2', 'd1', 'u', 'None'],          # RNA depth with wrong number of phases
-    ['A', 'm1;m2', 'None', 'None', 'r1;r2', 'None', 'None', 'x1'],       # unphased RNA depth without unphased RNA
-    ['A', 'm1;m2', 'None', 'None', 'r1;r2', 'None', 'u', 'x1;x2'],       # unphased RNA depth has phases
+    ['A', 'm1;m2', 'f1', 'None', 'r1;r2', 'None', 'u', 'None', 'None'],          # wrong number of phases
+    ['A', 'None', 'f1;f2', 'None', 'None', 'None', 'None', 'None', 'None'],      # missing methylation
+    ['A', 'm1;m2', 'None', 'a1;a2', 'None', 'None', 'None', 'None', 'None'],     # depth without fiberseq
+    ['A', 'm1;m2', 'None', 'None', 'None', 'None', 'u', 'None', 'None'],         # unphased RNA without RNA
+    ['', 'm1;m2', 'f1;f2', 'None', 'None', 'None', 'None', 'None', 'None'],      # missing state_name
+    ['A', 'm1;m2', 'None', 'None', 'None', 'd1;d2', 'None', 'None', 'None'],     # RNA depth without RNA
+    ['A', 'm1;m2', 'None', 'None', 'r1;r2', 'd1', 'u', 'None', 'None'],          # RNA depth with wrong number of phases
+    ['A', 'm1;m2', 'None', 'None', 'r1;r2', 'None', 'None', 'x1', 'None'],       # unphased RNA depth without unphased RNA
+    ['A', 'm1;m2', 'None', 'None', 'r1;r2', 'None', 'u', 'x1;x2', 'None'],       # unphased RNA depth has phases
+    ['A', 'm1;m2', 'None', 'None', 'r1;r2', 'None', 'u', 'None', 'f'],           # unphased Fiber-seq without Fiber-seq
+    ['A', 'm1;m2', 'f1;f2', 'None', 'None', 'None', 'None', 'None', 'f1;f2'],    # unphased Fiber-seq has phases
 ])
 def test_parse_rejects_invalid_rows(tmp_path, row):
     with pytest.raises(ValueError):
@@ -64,7 +67,7 @@ def test_parse_rejects_invalid_rows(tmp_path, row):
 
 
 def test_parse_rejects_duplicate_names_and_bad_header(tmp_path):
-    row = ['A', 'm1;m2', 'f1;f2', 'None', 'None', 'None', 'None', 'None']
+    row = ['A', 'm1;m2', 'f1;f2', 'None', 'None', 'None', 'None', 'None', 'None']
     with pytest.raises(ValueError):
         PhasedFiberRNA._parse_cell_lines_tsv(write_tsv(tmp_path, row, row), num_phases=2)
     bad = tmp_path / 'bad.tsv'
@@ -128,10 +131,10 @@ def cell_line_files(tmp_path):
     )
 
 
-def make_handler(tmp_path, files, unphased_depth=True, **kwargs):
+def make_handler(tmp_path, files, unphased_depth=True, unphased_fiberseq='None', **kwargs):
     row = ['Cell', f"{files['methylation']};{files['methylation']}", 'None', 'None',
            f"{files['rna_hap1']};{files['rna_hap2']}", f"{files['depth_hap1']};{files['depth_hap2']}",
-           files['rna_unphased'], files['depth_all'] if unphased_depth else 'None']
+           files['rna_unphased'], files['depth_all'] if unphased_depth else 'None', unphased_fiberseq]
     return PhasedFiberRNA(
         sequence_files_by_phase=[files['fasta'], files['fasta']],
         cell_lines_tsv=write_tsv(tmp_path, row),
@@ -233,7 +236,7 @@ def test_haploid_cell_line_has_the_unphased_labels(tmp_path, cell_line_files):
     files = cell_line_files
     row = ['Cell', f"{files['methylation']};{files['methylation']}", 'None', 'None',
            f"{files['rna_unphased']};{files['rna_unphased']}", f"{files['depth_all']};{files['depth_all']}",
-           files['rna_unphased'], files['depth_all']]
+           files['rna_unphased'], files['depth_all'], 'None']
     handler = PhasedFiberRNA(
         sequence_files_by_phase=[files['fasta'], files['fasta']],
         cell_lines_tsv=write_tsv(tmp_path, row),
