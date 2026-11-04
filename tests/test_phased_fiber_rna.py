@@ -163,25 +163,26 @@ def depth_ratio(depth):
     return np.clip(depth / depth.mean(), 0.25, 32)  # the genome is this one contig, so its mean is the mean over the bins
 
 
-def test_phased_rna_is_corrected_per_haplotype_and_totals_to_the_depth_of_all_reads(tmp_path, cell_line_files):
+def test_phased_rna_is_corrected_per_haplotype_and_averages_to_the_depth_of_all_reads(tmp_path, cell_line_files):
     labels = process(make_handler(tmp_path, cell_line_files, normalize_phased_to_unphased_counts=True, rna_depth_correction=True))
-    # independent calculation: counts per base in each bin, each haplotype by its own depth ratio, the total by the depth of all reads
+    # independent calculation: counts per base in each bin, each haplotype by its own depth ratio, the unphased level by the depth
+    # of all reads, and each haplotype on the scale of the unphased level (times the number of phases)
     phased = [COUNTS_HAP1 / BIN / depth_ratio(DEPTH_HAP1), COUNTS_HAP2 / BIN / depth_ratio(DEPTH_HAP2)]
     total = (COUNTS_HAP1 + COUNTS_HAP2 + COUNTS_UNPHASED_ONLY) / BIN / depth_ratio(DEPTH_ALL)
-    scale = total / (phased[0] + phased[1] + PSEUDOCOUNT)
+    scale = total * 2 / (phased[0] + phased[1] + PSEUDOCOUNT)
     expected = np.stack([phased[0] * scale, phased[1] * scale])
     assert np.allclose(labels[:, :, 0], expected)
-    # the phases add up to the total, which is corrected by the depth of all reads
+    # the phases average to the unphased level, which is corrected by the depth of all reads
     has_phased_counts = (COUNTS_HAP1 + COUNTS_HAP2) > 0
-    assert np.allclose(labels[:, :, 0].sum(axis=0)[has_phased_counts], total[has_phased_counts])
+    assert np.allclose(labels[:, :, 0].mean(axis=0)[has_phased_counts], total[has_phased_counts])
     # on bin 2 hap1 is at 80/47.5 = 1.68x its own mean depth and hap2 at 1.0x, so hap1's raw share of 30/(30+10) = 0.75 is
     # corrected to (30/1.68)/(30/1.68 + 10/1.0) = 0.64
     ratio_hap1, ratio_hap2 = depth_ratio(DEPTH_HAP1)[2], depth_ratio(DEPTH_HAP2)[2]
     assert ratio_hap1 == pytest.approx(80 / 47.5) and ratio_hap2 == pytest.approx(1.0)
     assert labels[0, 2, 0] / labels[:, 2, 0].sum() == pytest.approx((30 / ratio_hap1) / (30 / ratio_hap1 + 10 / ratio_hap2))
     assert labels[0, 2, 0] / labels[:, 2, 0].sum() < 0.75
-    # a bin with counts of only one haplotype keeps them all
-    assert labels[0, 6, 0] == 0 and labels[1, 6, 0] == pytest.approx(total[6])
+    # a bin with counts of only one haplotype: that haplotype is on the scale of the unphased level for itself, i.e. twice it
+    assert labels[0, 6, 0] == 0 and labels[1, 6, 0] == pytest.approx(2 * total[6])
 
 
 def test_without_per_haplotype_depth_the_split_would_be_the_raw_split(tmp_path, cell_line_files):
@@ -213,3 +214,41 @@ def test_depth_files_are_ignored_when_correction_is_off(tmp_path, cell_line_file
 def test_phase_normalization_with_depth_correction_requires_unphased_rna_depth_files(tmp_path, cell_line_files):
     with pytest.raises(ValueError, match='unphased_rna_depth_files'):
         make_handler(tmp_path, cell_line_files, unphased_depth=False, normalize_phased_to_unphased_counts=True, rna_depth_correction=True)
+
+
+def test_phased_rna_is_on_the_scale_of_the_unphased_rna(tmp_path, cell_line_files):
+    """Each phase's track sums to about what the unphased track does (where all phases are phased), so one task fits both."""
+    labels = process(make_handler(tmp_path, cell_line_files, normalize_phased_to_unphased_counts=True, rna_depth_correction=True))
+    total = (COUNTS_HAP1 + COUNTS_HAP2 + COUNTS_UNPHASED_ONLY) / BIN / depth_ratio(DEPTH_ALL)
+    both = (COUNTS_HAP1 > 0) & (COUNTS_HAP2 > 0)
+    assert both.any()
+    # where both haplotypes have reads, the haplotype labels are the unphased level split in proportion, so they average to it
+    assert np.allclose(labels[:, both, 0].mean(axis=0), total[both])
+    # and neither is a share (half) of the unphased level: the larger one is at least the unphased level
+    assert (labels[:, both, 0].max(axis=0) >= total[both] - 1e-9).all()
+
+
+def test_haploid_cell_line_has_the_unphased_labels(tmp_path, cell_line_files):
+    """A cell line given as unphased//unphased gets, in both phases, its unphased label."""
+    files = cell_line_files
+    row = ['Cell', f"{files['methylation']};{files['methylation']}", 'None', 'None',
+           f"{files['rna_unphased']};{files['rna_unphased']}", f"{files['depth_all']};{files['depth_all']}",
+           files['rna_unphased'], files['depth_all']]
+    handler = PhasedFiberRNA(
+        sequence_files_by_phase=[files['fasta'], files['fasta']],
+        cell_lines_tsv=write_tsv(tmp_path, row),
+        label_bin_size=BIN, label_num_bins=NUM_BINS,
+        rna_handler_cls=MultiBedGzLabelHandler,
+        kwargs_by_data_type={
+            'methylation': {'binarize': False, 'threshold': None, 'extend_cpg_sites': True, 'cpg_values_rescale': 0.01},
+            'fiberseq': {'normalize_counts_per': 1e9, 'scale': 1, 'clip': 32},
+            'rna': {'normalize_counts_per': None, 'scale': 1, 'clip': 1e12},
+        },
+        phase_normalization_pseudocount=PSEUDOCOUNT,
+        normalize_phased_to_unphased_counts=True,
+        rna_depth_correction=True,
+    )
+    labels = process(handler)
+    unphased = (COUNTS_HAP1 + COUNTS_HAP2 + COUNTS_UNPHASED_ONLY) / BIN / depth_ratio(DEPTH_ALL)
+    assert np.allclose(labels[0, :, 0], unphased, rtol=1e-4, atol=1e-9)
+    assert np.allclose(labels[1, :, 0], unphased, rtol=1e-4, atol=1e-9)

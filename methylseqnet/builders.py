@@ -1655,10 +1655,19 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
     Fiber-seq depth correction it is selected by this flag, not by a handler class, and it requires
     MultiBedGzLabelHandler as the rna_handler_cls. The RNA of each phase is corrected by the depth of that phase
     (rna_depth_files). With normalize_phased_to_unphased_counts=True, the phased RNA is then rescaled bin by bin so
-    that the phases add up to the unphased RNA, which is corrected by the depth of all reads
-    (unphased_rna_depth_files). So the total comes from the depth of all reads, and the split between the
-    phases from the per-phase corrected counts. A factor common to both phases, such as the fraction of reads that
+    that the phases average to the unphased RNA, which is corrected by the depth of all reads
+    (unphased_rna_depth_files): the label of a phase is the unphased RNA times that phase's share of the phases'
+    counts, times the number of phases. So the level comes from the depth of all reads, and the split between the
+    phases from the per-phase corrected counts. A factor common to all phases, such as the fraction of reads that
     could be phased, cancels in the split. With the flag off, the depth files are ignored.
+
+    Scale of the phased RNA labels: with normalize_phased_to_unphased_counts=True each phase's RNA is on the scale
+    of the unphased RNA (counts per billion of the library, as if every copy behaved like that phase), not a share
+    of it. For two phases that behave alike the labels of both equal the unphased label; where one phase has all
+    the reads its label is twice the unphased label. A phase's track therefore sums to about the same library size
+    as the unphased track, and one task can be trained on phased and unphased data of the same cells. Fiber-seq
+    labels, which are per-molecule rates, are on this scale without any rescaling. A cell line given as
+    unphased//unphased (a haploid line) has labels equal to its unphased labels.
     """
     TSV_COLUMNS = ['state_name','methylation_files','fiberseq_files','fiberseq_depth_files','rna_files','rna_depth_files','unphased_rna_file','unphased_rna_depth_files']
 
@@ -1929,7 +1938,8 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
                     unphased_rna_counts = np.array(self.unphased_rna_loaders[cell_line_idx].load_labels_batch(sample_list))
                     phased_counts = np.array(rna_list)
                     phased_sum = phased_counts.sum(axis=1)
-                    scaling_factor = unphased_rna_counts / (phased_sum + self.phase_normalization_pseudocount)
+                    # the phases average to the unphased counts, so each phase is on the scale of the unphased counts
+                    scaling_factor = unphased_rna_counts * self.num_phases / (phased_sum + self.phase_normalization_pseudocount)
                     normalized_phased_counts = phased_counts * scaling_factor[:, np.newaxis, :]
                     rna_list = [normalized_phased_counts[i] for i in range(num_samples)]
                 tracks_list.append(rna_list)
