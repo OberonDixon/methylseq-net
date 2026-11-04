@@ -9,6 +9,8 @@ import matplotlib.pyplot as plt
 from tqdm.auto import tqdm
 from collections import defaultdict
 import warnings
+import json
+import hashlib
 
 ################################################################################################################
 ####                                         Abstract Base Classes                                          ####
@@ -852,6 +854,37 @@ class DepthCorrectedBigWigLabelHandler(MultiBigWigLabelHandler):
 @gin.register
 @gin.configurable
 class MultiBedGzLabelHandler(LabelHandler):
+    """
+    Loads per-position counts (e.g. CAGE or Iso-seq TSS counts) from tabix-indexed bed.gz files into binned label
+    vectors. Per bin, in order: mean counts per base over the bin; optional GC normalization; optional copy-number
+    (depth) correction; division by counts_normalization (library size, so that the total is normalize_counts_per);
+    clipping.
+
+    Copy-number (depth) correction. If depth_bigwig_files is given, each bin is divided by the local DNA depth
+    ratio, so that the labels no longer carry the copy number of the sample (e.g. aneuploidy of a cell line):
+        ratio = clip(bin mean of summed depth / genome-wide mean depth, depth_ratio_min, depth_ratio_max) ** depth_exponent
+    depth_bigwig_files is one list of per-base depth bigwigs from the same cell line (their values are summed, e.g.
+    the Fiber-seq acc, link and nuc tracks, which add up to the total coverage). The genome-wide mean depth comes from
+    the bigwig headers, so it includes assembly gaps. There is deliberately no smoothing: long-read depth is smooth
+    at the bin scale wherever the genome is mappable. The ratio is clamped only as a numerical guard, so these are
+    limits on how far the counts of one bin can be rescaled, not statements about copy number: counts are divided by
+    the ratio, so they are scaled up by at most 1/depth_ratio_min and down by at most 1/depth_ratio_max.
+    depth_ratio_min (must be > 0, default 0.25) stops zero-depth assembly gaps and noisy low-depth bins from being
+    amplified (at most 4x). It is the riskier side, as it amplifies noise, so it should not be lowered casually.
+    depth_ratio_max (default 32) is deliberately high, so that real focal amplifications, which can reach tens of
+    copies, are corrected and not clipped. depth_exponent=1 assumes expression scales linearly with copy number
+    (given the epigenetic state); lower values correct less.
+    Library-size normalization. Without depth correction counts_normalization is the library's total counts over
+    normalize_counts_per, so that the track sums to normalize_counts_per. With depth correction the total is the
+    depth-CORRECTED one, the sum over all rows of count / ratio, so that the corrected track again sums to
+    normalize_counts_per (the correction would otherwise move the total of a line, by 10% or more for aneuploid lines, and
+    with it the scale at which lines are compared). Rows on contigs the depth bigwigs do not have are not corrected. The
+    ratio of a row is that of the genome-aligned bin of label_bin_size bases that contains it, whereas the labels are
+    binned from the start of each sample, which averages out. The corrected total needs the depth of every bin with a row,
+    which takes minutes per library, so it is cached in a small json file next to the bed (or in depth_total_cache_dir),
+    keyed by everything it depends on: the bed and bigwig files (path, size, modification time), the bin size and the
+    clamp and exponent. A second handler on the same inputs reads it at once, so compute it once ahead of parallel jobs.
+    """
     def __init__(
             self,
             bedgz_files: list,
@@ -864,7 +897,34 @@ class MultiBedGzLabelHandler(LabelHandler):
             scale=1,
             clip=1024,
             soft_clip=True,
+            depth_bigwig_files: list | None = None,
+            depth_ratio_min: float = 0.25,
+            depth_ratio_max: float = 32.0,
+            depth_exponent: float = 1.0,
+            depth_total_cache_dir: str | None = None,
             ):    
+        self.depth_bigwig_files = None
+        self.depth_total_cache_dir = depth_total_cache_dir
+        if depth_bigwig_files is not None:
+            if not isinstance(depth_bigwig_files,(list,tuple)) or len(depth_bigwig_files)==0:
+                raise ValueError("depth_bigwig_files must be a non-empty list of bigwig files whose depths are summed.")
+            if not 0 < depth_ratio_min <= depth_ratio_max:
+                raise ValueError(f"Need 0 < depth_ratio_min <= depth_ratio_max, got {depth_ratio_min} and {depth_ratio_max}.")
+            self.depth_bigwig_files = [str(f) for f in depth_bigwig_files]
+            self.depth_ratio_min = depth_ratio_min
+            self.depth_ratio_max = depth_ratio_max
+            self.depth_exponent = depth_exponent
+            # bigwig header sumData is the sum of value*bases; the genome length is the contig lengths of the first file
+            depth_total = 0
+            for bigwig_file in self.depth_bigwig_files:
+                bw = pyBigWig.open(bigwig_file)
+                depth_total += bw.header()['sumData']
+                if bigwig_file==self.depth_bigwig_files[0]:
+                    genome_length = sum(bw.chroms().values())
+                bw.close()
+            self.depth_baseline = depth_total / genome_length
+            if not self.depth_baseline > 0:
+                raise ValueError(f"Mean depth of {self.depth_bigwig_files} is not positive.")
         self.bedgz_files = [str(bedgz_file) for bedgz_file in bedgz_files]
         self.label_bin_size = label_bin_size
         self.combine_operation = combine_operation
@@ -878,6 +938,9 @@ class MultiBedGzLabelHandler(LabelHandler):
         if self.normalize_counts_per is not None:
             total_counts = 0
             for bedgz_file in self.bedgz_files:
+                if self.depth_bigwig_files is not None:
+                    total_counts += self._depth_corrected_total(bedgz_file)
+                    continue
                 tbx = pysam.TabixFile(bedgz_file)
                 for chrom in tbx.contigs:
                     for row in tbx.fetch(chrom):
@@ -892,6 +955,82 @@ class MultiBedGzLabelHandler(LabelHandler):
         else:
             self.counts_normalization = 1
                 
+    def _depth_corrected_total_cache_file(self,bedgz_file):
+        """Path of the json cache of the depth-corrected total of this bed, which is specific to everything the total depends on."""
+        def file_state(path):
+            st = os.stat(path)
+            return [os.path.abspath(path), st.st_size, st.st_mtime_ns]
+        key = {
+            'version': 1,
+            'bed': file_state(bedgz_file),
+            'depth': [file_state(path) for path in self.depth_bigwig_files],
+            'bin_size': self.label_bin_size,
+            'ratio_min': self.depth_ratio_min, 'ratio_max': self.depth_ratio_max, 'exponent': self.depth_exponent,
+        }
+        digest = hashlib.sha1(json.dumps(key, sort_keys=True).encode()).hexdigest()[:12]
+        cache_dir = self.depth_total_cache_dir or os.path.dirname(os.path.abspath(bedgz_file))
+        return os.path.join(cache_dir, f"{os.path.basename(bedgz_file)}.cn_total.{digest}.json")
+
+    def _depth_corrected_total(self,bedgz_file):
+        """The sum over the rows of the bed of count / depth ratio, cached (see the class docstring)."""
+        cache_file = self._depth_corrected_total_cache_file(bedgz_file)
+        if os.path.exists(cache_file):
+            with open(cache_file) as f:
+                return json.load(f)['corrected_total']
+        print(f"Computing the depth-corrected library size of {bedgz_file} (once; cached in {cache_file})",flush=True)
+        corrected_total, raw_total, uncorrected_counts = self._compute_depth_corrected_total(bedgz_file)
+        print(f"  raw total {raw_total:.0f}, corrected total {corrected_total:.0f} ({corrected_total/raw_total:.3f}x); "
+              f"{uncorrected_counts/raw_total:.2%} of the counts are on contigs without depth and not corrected",flush=True)
+        try:
+            os.makedirs(os.path.dirname(cache_file),exist_ok=True)
+            tmp_file = f"{cache_file}.{os.getpid()}.tmp"
+            with open(tmp_file,'w') as f:
+                json.dump({'corrected_total':corrected_total,'raw_total':raw_total,'uncorrected_counts':uncorrected_counts,
+                           'bed':os.path.abspath(bedgz_file),'depth_bigwig_files':self.depth_bigwig_files},f)
+            os.replace(tmp_file,cache_file) # atomic, so that parallel jobs never read a partial file
+        except OSError as e:
+            warnings.warn(f"Could not cache the depth-corrected library size in {cache_file}: {e}")
+        return corrected_total
+
+    def _compute_depth_corrected_total(self,bedgz_file,chunk_bins=32768):
+        """
+        Returns (sum of count / depth ratio over the rows, sum of the counts, counts on contigs without depth), with the depth
+        ratio of a row that of the genome-aligned bin of label_bin_size bases containing it, as depth_ratio() computes it.
+        The depth is read in chunks of chunk_bins bins, and only where there are rows.
+        """
+        bin_size = self.label_bin_size
+        tbx = pysam.TabixFile(bedgz_file)
+        bws = [pyBigWig.open(f) for f in self.depth_bigwig_files]
+        contig_lengths = bws[0].chroms()
+        corrected_total = raw_total = uncorrected_counts = 0.0
+        for contig in tbx.contigs:
+            positions, counts = [], []
+            for row in tbx.fetch(contig):
+                tabix_fields = row.split("\t")
+                positions.append(int(tabix_fields[1])); counts.append(int(tabix_fields[4]))
+            positions = np.array(positions,dtype=np.int64); counts = np.array(counts,dtype=np.float64)
+            raw_total += counts.sum()
+            if contig not in contig_lengths:
+                corrected_total += counts.sum(); uncorrected_counts += counts.sum()
+                continue
+            contig_length = contig_lengths[contig]
+            bins = positions // bin_size
+            chunk_of_row = bins // chunk_bins
+            for chunk in np.unique(chunk_of_row):
+                start = int(chunk) * chunk_bins * bin_size
+                end = min(start + chunk_bins * bin_size, contig_length)
+                depth = np.zeros(chunk_bins * bin_size)
+                if end > start:
+                    for bw in bws:
+                        depth[:end-start] += np.nan_to_num(bw.values(contig,start,end,numpy=True),nan=0.0) # as _read_values
+                ratio = depth.reshape(-1,bin_size).mean(axis=1) / self.depth_baseline
+                ratio = np.clip(ratio,self.depth_ratio_min,self.depth_ratio_max) ** self.depth_exponent
+                in_chunk = chunk_of_row == chunk
+                corrected_total += (counts[in_chunk] / ratio[bins[in_chunk] - int(chunk) * chunk_bins]).sum()
+        for bw in bws:
+            bw.close()
+        return corrected_total, raw_total, uncorrected_counts
+
     def counts_vector_from_bedgz(self,bedgz_file,chrom,start,end):
         counts_vector = np.zeros(end-start)
         start_pad = 0 - min(start,0)
@@ -902,7 +1041,18 @@ class MultiBedGzLabelHandler(LabelHandler):
             counts_vector[genomic_coord-start]+=counts
         return counts_vector
         
-    def load_labels(self,source,start,end,bedgz_files,gc_content):
+    def depth_ratio(self,source,start,end,depth_bws):
+        """Per-bin ratio of the local summed depth to the genome-wide mean depth, clamped; see the class docstring."""
+        depth = np.zeros(end-start)
+        for bw in depth_bws:
+            contig_length = bw.chroms()[source]
+            lo, hi = max(start,0), min(end,contig_length) # zero depth off the contig ends
+            if hi>lo:
+                depth[lo-start:hi-start] += np.nan_to_num(np.array(bw.values(source,lo,hi),dtype=float),nan=0.0)
+        ratio = depth.reshape(-1,self.label_bin_size).mean(axis=1) / self.depth_baseline
+        return np.clip(ratio,self.depth_ratio_min,self.depth_ratio_max) ** self.depth_exponent
+
+    def load_labels(self,source,start,end,bedgz_files,gc_content,depth_bws=None):
         values_list = []
         if (end - start)%self.label_bin_size != 0: # - 2*self.trim_off_ends
             raise ValueError(f"Genomic region {source}:{start}-{end} cannot be evenly binned into bins of size {self.label_bin_size}.") # after trimming {self.trim_off_ends} from the ends of the input
@@ -918,6 +1068,17 @@ class MultiBedGzLabelHandler(LabelHandler):
             # This may in future be replaced with a more sophisticated calculation
             aggregated_values = aggregated_values/(gc_content + 0.1)
 
+        if self.depth_bigwig_files is not None:
+            if depth_bws is None: # load_labels called directly rather than through load_labels_batch
+                depth_bws = [pyBigWig.open(f) for f in self.depth_bigwig_files]
+                try:
+                    aggregated_values = aggregated_values/self.depth_ratio(source,start,end,depth_bws)
+                finally:
+                    for bw in depth_bws:
+                        bw.close()
+            else:
+                aggregated_values = aggregated_values/self.depth_ratio(source,start,end,depth_bws)
+
         aggregated_values = aggregated_values/self.counts_normalization
 
         if self.binarize:
@@ -932,12 +1093,18 @@ class MultiBedGzLabelHandler(LabelHandler):
             else:
                 return np.clip(a=self.scale*aggregated_values, a_min=0, a_max=self.clip)       
     def load_labels_batch(self,sample_list,gc_content_list=None):
-        if self.normalize_gc:
-            if gc_content_list is None:
-                raise ValueError("Must provide a gc_content_list if MultiBigWigLabelHandler.normalize_gc = True")
-            labels = [self.load_labels(**sample,bedgz_files=self.bedgz_files,gc_content=gc_content) for sample,gc_content in zip(sample_list,gc_content_list)]  
-        else:
-            labels = [self.load_labels(**sample,bedgz_files=self.bedgz_files,gc_content=None) for sample in sample_list]
+        depth_bws = [pyBigWig.open(f) for f in self.depth_bigwig_files] if self.depth_bigwig_files is not None else None
+        try:
+            if self.normalize_gc:
+                if gc_content_list is None:
+                    raise ValueError("Must provide a gc_content_list if MultiBigWigLabelHandler.normalize_gc = True")
+                labels = [self.load_labels(**sample,bedgz_files=self.bedgz_files,gc_content=gc_content,depth_bws=depth_bws) for sample,gc_content in zip(sample_list,gc_content_list)]  
+            else:
+                labels = [self.load_labels(**sample,bedgz_files=self.bedgz_files,gc_content=None,depth_bws=depth_bws) for sample in sample_list]
+        finally:
+            if depth_bws is not None:
+                for bw in depth_bws:
+                    bw.close()
 
         return labels
 
@@ -1464,12 +1631,36 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
         fiberseq_depth_files with fiberseq_handler_cls=DepthCorrectedBigWigLabelHandler only: the depth
                              bigwigs per phase, phases separated by ';' and files within a phase by ','
         rna_files            RNA bedgz per phase, phases separated by ';'; None to omit the task
+        rna_depth_files      with rna_depth_correction=True only: the DNA depth bigwigs used to correct the RNA of
+                             each phase for copy number, in the same format as fiberseq_depth_files (phases
+                             separated by ';' and files within a phase by ','); normally the same files as
+                             fiberseq_depth_files. Like the Fiber-seq correction, it is per phase: phase i of the
+                             RNA is corrected by phase i of the depth, so that copy number changes specific to a
+                             haplotype are corrected too, and the RNA and depth files of a phase must be the same
+                             haplotype. See MultiBedGzLabelHandler for the correction itself.
         unphased_rna_file    unphased RNA bedgz used for normalize_phased_to_unphased_counts; None if no RNA
+        unphased_rna_depth_files
+                             with rna_depth_correction=True and normalize_phased_to_unphased_counts=True only: the
+                             depth bigwigs of all reads of the cell line (one group of files separated by ',',
+                             no phases), which correct the unphased RNA that the phased RNA is rescaled to. Use
+                             the depth of all reads, not the sum of the phased depths: the latter only counts the
+                             reads that could be phased, which varies across the genome and is nearly none for a
+                             haploid cell line.
     'None' or an empty cell means not provided. Blank lines and lines starting with '#' are skipped.
     Every cell line gets a methylation state, and a Fiber-seq and/or RNA track unless omitted; an omitted
     task has no track at all (rather than a masked one). Tracks are ordered by cell line, Fiber-seq then RNA.
+
+    rna_depth_correction (default False) corrects the RNA for copy number, so that the copy number of a cell line
+    (including aneuploidy, and changes specific to one haplotype) is not carried in its RNA labels. Unlike the
+    Fiber-seq depth correction it is selected by this flag, not by a handler class, and it requires
+    MultiBedGzLabelHandler as the rna_handler_cls. The RNA of each phase is corrected by the depth of that phase
+    (rna_depth_files). With normalize_phased_to_unphased_counts=True, the phased RNA is then rescaled bin by bin so
+    that the phases add up to the unphased RNA, which is corrected by the depth of all reads
+    (unphased_rna_depth_files). So the total comes from the depth of all reads, and the split between the
+    phases from the per-phase corrected counts. A factor common to both phases, such as the fraction of reads that
+    could be phased, cancels in the split. With the flag off, the depth files are ignored.
     """
-    TSV_COLUMNS = ['state_name','methylation_files','fiberseq_files','fiberseq_depth_files','rna_files','unphased_rna_file']
+    TSV_COLUMNS = ['state_name','methylation_files','fiberseq_files','fiberseq_depth_files','rna_files','rna_depth_files','unphased_rna_file','unphased_rna_depth_files']
 
     def __init__(
             self,
@@ -1488,6 +1679,7 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
             phase_normalization_pseudocount: float=0.1,
             normalize_label_counts: bool=False,
             fiberseq_handler_cls = MultiBigWigLabelHandler,
+            rna_depth_correction: bool=False,
     ):
         self.max_chunks_in_mem = max_chunks_in_mem
         self.label_num_bins = label_num_bins
@@ -1561,19 +1753,35 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
 
             rna_files = cell_line['rna_files']
             if rna_files is not None:
+                phased_depth_kwargs = [{} for _ in rna_files]
+                unphased_depth_kwargs = {}
+                if rna_depth_correction:
+                    if cell_line['rna_depth_files'] is None:
+                        raise ValueError(f"Cell line {self.state_names[cell_type]}: rna_depth_correction requires rna_depth_files in {cell_lines_tsv}.")
+                    if not issubclass(rna_handler_cls, MultiBedGzLabelHandler):
+                        raise ValueError(f"rna_depth_correction is only supported by MultiBedGzLabelHandler, not {rna_handler_cls.__name__}.")
+                    # each phase is corrected by its own depth, like the Fiber-seq
+                    phased_depth_kwargs = [{'depth_bigwig_files':phase_files} for phase_files in cell_line['rna_depth_files']]
+                    if self.normalize_phased_to_unphased_counts:
+                        # the phased RNA is rescaled to add up to the unphased RNA, so that must be corrected too, using the depth of all reads
+                        if cell_line['unphased_rna_depth_files'] is None:
+                            raise ValueError(f"Cell line {self.state_names[cell_type]}: rna_depth_correction with normalize_phased_to_unphased_counts requires unphased_rna_depth_files in {cell_lines_tsv}.")
+                        unphased_depth_kwargs = {'depth_bigwig_files':cell_line['unphased_rna_depth_files']}
                 self.rna_label_handlers.append([
                     rna_handler_cls(
                         [rna_file],
                         label_bin_size = label_bin_size,
                         **phased_rna_kwargs,
+                        **depth_kwargs,
                     )
-                    for rna_file in rna_files
+                    for rna_file,depth_kwargs in zip(rna_files,phased_depth_kwargs)
                 ])
                 self.unphased_rna_loaders.append(
                     rna_handler_cls(
                         [cell_line['unphased_rna_file']],
                         label_bin_size = label_bin_size,
                         **kwargs_by_data_type['rna'],
+                        **unphased_depth_kwargs,
                     ) if self.normalize_phased_to_unphased_counts else None
                 )
                 self.io_mappings_list.append({
@@ -1623,12 +1831,20 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
             cell_line['fiberseq_depth_files'] = None if depth_files is None else [
                 [depth_file.strip() for depth_file in phase_files.split(',')] for phase_files in depth_files
             ]
+            rna_depth_files = split_field(row['rna_depth_files'], name, 'rna_depth_files')
+            cell_line['rna_depth_files'] = None if rna_depth_files is None else [
+                [depth_file.strip() for depth_file in phase_files.split(',')] for phase_files in rna_depth_files
+            ]
             unphased = row['unphased_rna_file'].strip()
             cell_line['unphased_rna_file'] = None if unphased in ('','None') else unphased
+            unphased_depth = row['unphased_rna_depth_files'].strip()
+            if ';' in unphased_depth:
+                raise ValueError(f"Cell line {name}: unphased_rna_depth_files is a single group of files separated by ',', without phases, but contains ';'.")
+            cell_line['unphased_rna_depth_files'] = None if unphased_depth in ('','None') else [depth_file.strip() for depth_file in unphased_depth.split(',')]
 
             if cell_line['methylation_files'] is None:
                 raise ValueError(f"Cell line {name}: methylation_files is required.")
-            for column in ('methylation_files','fiberseq_files','fiberseq_depth_files','rna_files'):
+            for column in ('methylation_files','fiberseq_files','fiberseq_depth_files','rna_files','rna_depth_files'):
                 if cell_line[column] is not None and len(cell_line[column]) != num_phases:
                     raise ValueError(
                         f"Cell line {name}: {column} has {len(cell_line[column])} phase(s) but "
@@ -1636,8 +1852,12 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
                     )
             if cell_line['fiberseq_depth_files'] is not None and cell_line['fiberseq_files'] is None:
                 raise ValueError(f"Cell line {name}: fiberseq_depth_files provided without fiberseq_files.")
+            if cell_line['rna_depth_files'] is not None and cell_line['rna_files'] is None:
+                raise ValueError(f"Cell line {name}: rna_depth_files provided without rna_files.")
             if cell_line['rna_files'] is None and cell_line['unphased_rna_file'] is not None:
                 raise ValueError(f"Cell line {name}: unphased_rna_file provided without rna_files.")
+            if cell_line['unphased_rna_depth_files'] is not None and cell_line['unphased_rna_file'] is None:
+                raise ValueError(f"Cell line {name}: unphased_rna_depth_files provided without unphased_rna_file.")
             cell_lines.append(cell_line)
         if not cell_lines:
             raise ValueError(f"{cell_lines_tsv} contains no cell lines.")
