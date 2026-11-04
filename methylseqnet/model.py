@@ -272,6 +272,8 @@ class ConditionedSeqNN(L.LightningModule):
         outputs_list = []
 
         dataset_log_descriptor = log_descriptor + "/" + dataset_key if log_descriptor else None
+        # subsetted losses group the channels of this batch, which are those of its dataset
+        self.apply_subsets_to_losses(self.loss_subsets_per_dataset[dataset_key])
         for variant_idx in range(sequence_all_variants.shape[1]):
             sequence = sequence_all_variants[:,variant_idx]
             conditioning_state = conditioning_state_all_variants[:,variant_idx]
@@ -285,14 +287,9 @@ class ConditionedSeqNN(L.LightningModule):
 
             # additionally mask out tasks that aren't in the data_types_subset, if provided
             if self.data_types_subset is not None:
-                subset_indices = io_mappings_df[io_mappings_df['data_type'].isin(self.data_types_subset)]['channel'].tolist()
-                subset_mask = torch.zeros_like(targets,dtype=torch.bool)
-                subset_mask[:,subset_indices,:] = 1
-                if mask is not None:
-                    mask = mask & subset_mask
-                else:
-                    mask = subset_mask
-                
+                subset_mask = self._data_types_subset_mask(targets, dataset_key)
+                mask = subset_mask if mask is None else mask & subset_mask
+
             if not self.regression:
                 targets = (targets>self.label_threshold_cts).float()
 
@@ -490,8 +487,7 @@ class ConditionedSeqNN(L.LightningModule):
 
     def set_io_mappings(self,io_mappings_str):
         self.io_mappings_str = io_mappings_str
-        subsets = self.get_loss_subsets_from_io_mappings()
-        self.apply_subsets_to_losses(subsets)
+        self.loss_subsets_per_dataset = self.get_loss_subsets_from_io_mappings()
         io_mappings_df = self.get_io_mappings_df()
         self.num_states = {}
         self.cell_type_list_per_dataset = {}
@@ -561,7 +557,7 @@ class ConditionedSeqNN(L.LightningModule):
     def apply_subsets_to_losses(self, subsets: list[list[int]]):
         """
         Find all PoissonMultinomialLoss modules in the model and assign `subsets`
-        if `subsetted` is True.
+        if `subsetted` is True. The channels are positions in the tensors of one dataset's batches.
         """
         for name, module in self.named_modules():
             if module.__class__.__name__ == "PoissonMultinomialLoss":
@@ -570,19 +566,35 @@ class ConditionedSeqNN(L.LightningModule):
                     logger.debug(f"Assigned subsets to PoissonMultinomialLoss module: {name}")
                 else:
                     logger.debug(f"Skipped {name}: subsetted is False")
-    
+
     def get_loss_subsets_from_io_mappings(self):
+        """
+        {dataset_key: subsets}, where subsets lists, for each data_type of the dataset, its channels as positions in
+        the tensors of that dataset's batches (the relative 'channel' column of the dataset's io_mappings rows).
+        _shared_step gives the losses the subsets of the dataset of each batch.
+        """
         io_mappings_df = self.get_io_mappings_df()
-        subsets = []
-        for data_type in io_mappings_df["data_type"].unique():
-            channels = (
-                io_mappings_df.loc[io_mappings_df["data_type"] == data_type, "channel"]
-                .astype(int)  # ensure it's int not object
-                .tolist()
-            )
-            subsets.append(channels)
-        return subsets
-    
+        subsets_per_dataset = {}
+        for dataset_key in io_mappings_df["dataset_key"].unique():
+            dataset_df = io_mappings_df[io_mappings_df["dataset_key"] == dataset_key]
+            subsets_per_dataset[dataset_key] = [
+                dataset_df.loc[dataset_df["data_type"] == data_type, "channel"].astype(int).tolist()  # ensure it's int not object
+                for data_type in dataset_df["data_type"].unique()
+            ]
+        return subsets_per_dataset
+
+    def _data_types_subset_mask(self, targets, dataset_key):
+        """
+        Boolean mask like `targets` (batch, channels, positions), True on the channels of dataset_key whose
+        data_type is in data_types_subset.
+        """
+        io_mappings_df = self.get_io_mappings_df()
+        dataset_df = io_mappings_df[io_mappings_df['dataset_key'] == dataset_key]
+        subset_indices = dataset_df[dataset_df['data_type'].isin(self.data_types_subset)]['channel'].tolist()
+        subset_mask = torch.zeros_like(targets, dtype=torch.bool)
+        subset_mask[:, subset_indices, :] = True
+        return subset_mask
+
     def _sequence_encoder_forward(self, sequence):
         if 'cpg_density' in self.supplemental_predict_outputs:
             bin_size = self.total_stride

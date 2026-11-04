@@ -5,7 +5,6 @@ import torch
 from methylseqnet.metrics import (
     PearsonAcrossPositions,
     PearsonAcrossTasks,
-    CCCAcrossVariants,
 )
 
 
@@ -37,23 +36,15 @@ def test_pearson_across_tasks_single_channel_nan():
     assert torch.isnan(result)
 
 
-def test_ccc_single_variant_nan():
-    t = torch.tensor([[[10., 20., 30., 40., 50.]]])
-    p = torch.tensor([[[12., 22., 32., 42., 52.]]])
-    result = CCCAcrossVariants()(t, p)
-    assert torch.isnan(result)
-
-
 def test_all_below_threshold_nan():
     t = torch.ones(2, 3, 10) * 2.0
     p = torch.ones(2, 3, 10) * 3.0
     assert torch.isnan(PearsonAcrossPositions()(t, p))
     assert torch.isnan(PearsonAcrossTasks()(t, p))
-    assert torch.isnan(CCCAcrossVariants()(t, p))
 
 
 def test_hand_computable_2var_2ch_3pos():
-    """All three metrics hand-computed for a small tensor."""
+    """Both metrics hand-computed for a small tensor."""
     t = torch.tensor([
         [[10., 20., 30.], [40., 50., 60.]],
         [[15., 25., 35.], [45., 55., 65.]],
@@ -78,20 +69,6 @@ def test_hand_computable_2var_2ch_3pos():
     vs = np.array([t_task[:, j].var() for j in range(6)])
     expected_pat = (rs * vs).sum() / (vs.sum() + 1e-8)
     assert abs(PearsonAcrossTasks()(t, p).item() - expected_pat) < 1e-5
-
-    # CCCAcrossVariants: CCC across variants per (channel x position) feature, then mean
-    t_ccc = tn.reshape(2, 6)
-    p_ccc = pn.reshape(2, 6)
-    cccs = []
-    for j in range(6):
-        tj, pj = t_ccc[:, j], p_ccc[:, j]
-        mx, my = tj.mean(), pj.mean()
-        vx, vy = tj.var(), pj.var()
-        sx, sy = np.sqrt(vx), np.sqrt(vy)
-        rho = hand_pearson(tj, pj)
-        cccs.append((2 * rho * sx * sy) / (vx + vy + (mx - my) ** 2 + 1e-8))
-    expected_ccc = np.mean(cccs)
-    assert abs(CCCAcrossVariants()(t, p).item() - expected_ccc) < 1e-5
 
 
 def test_masking():
@@ -139,7 +116,7 @@ def test_random_smoke():
     t = torch.rand(2, 8, 40) * 50
     p = t * 0.7 + torch.randn_like(t) * 5
 
-    for MetricCls in [PearsonAcrossPositions, PearsonAcrossTasks, CCCAcrossVariants]:
+    for MetricCls in [PearsonAcrossPositions, PearsonAcrossTasks]:
         result = MetricCls()(t, p)
         assert torch.isfinite(result), f"{MetricCls.__name__} returned non-finite value"
         assert result.item() > 0, f"{MetricCls.__name__} expected positive correlation on correlated data"
@@ -151,6 +128,106 @@ def test_genomic_scale_smoke():
     t = torch.rand(2, 63, 896) * 50
     p = t * 0.8 + torch.randn_like(t) * 3
 
-    for MetricCls in [PearsonAcrossPositions, PearsonAcrossTasks, CCCAcrossVariants]:
+    for MetricCls in [PearsonAcrossPositions, PearsonAcrossTasks]:
         result = MetricCls()(t, p)
         assert torch.isfinite(result), f"{MetricCls.__name__} returned non-finite at genomic scale"
+
+# ---------------------------------------------------------------------------------------------------------------
+# masks: masked entries take no part in a metric, whatever the targets and predictions hold there
+# ---------------------------------------------------------------------------------------------------------------
+METRICS = [PearsonAcrossPositions, PearsonAcrossTasks]
+
+
+def correlated_pair(seed=0, shape=(2, 4, 60)):
+    torch.manual_seed(seed)
+    t = torch.rand(*shape) * 40 + 6
+    return t, t * 0.8 + torch.randn_like(t) * 3
+
+
+@pytest.mark.parametrize('MetricCls', METRICS)
+def test_all_true_mask_is_no_mask(MetricCls):
+    t, p = correlated_pair()
+    assert MetricCls()(t, p, torch.ones_like(t, dtype=torch.bool)).item() == pytest.approx(MetricCls()(t, p).item(), abs=1e-6)
+
+
+@pytest.mark.parametrize('MetricCls', METRICS)
+def test_values_at_masked_entries_do_not_matter(MetricCls):
+    t, p = correlated_pair()
+    mask = torch.rand_like(t) > 0.4
+    reference = MetricCls()(t, p, mask).item()
+    t_junk, p_junk = t.clone(), p.clone()
+    t_junk[~mask] = torch.rand(int((~mask).sum())) * 500
+    p_junk[~mask] = torch.rand(int((~mask).sum())) * 500
+    assert MetricCls()(t_junk, p_junk, mask).item() == pytest.approx(reference, abs=1e-5)
+    t_zero = t.clone()
+    t_zero[~mask] = 0
+    assert MetricCls()(t_zero, p, mask).item() == pytest.approx(reference, abs=1e-5)
+
+
+def test_masked_positions_equal_removed_positions_across_positions():
+    t, p = correlated_pair()
+    keep = torch.rand(t.shape[-1]) > 0.3
+    mask = keep.expand_as(t)
+    assert PearsonAcrossPositions()(t, p, mask).item() == pytest.approx(PearsonAcrossPositions()(t[..., keep], p[..., keep]).item(), abs=1e-5)
+
+
+def test_masked_positions_equal_removed_positions_across_tasks():
+    t, p = correlated_pair()
+    keep = torch.rand(t.shape[-1]) > 0.3
+    mask = keep.expand_as(t)
+    assert PearsonAcrossTasks()(t, p, mask).item() == pytest.approx(PearsonAcrossTasks()(t[..., keep], p[..., keep]).item(), abs=1e-5)
+
+
+def test_across_tasks_uses_only_unmasked_channels_at_each_position():
+    t, p = correlated_pair(shape=(1, 5, 30))
+    mask = torch.ones_like(t, dtype=torch.bool)
+    mask[0, 4, :] = False          # channel 4 masked everywhere: same as dropping the channel
+    assert PearsonAcrossTasks()(t, p, mask).item() == pytest.approx(PearsonAcrossTasks()(t[:, :4], p[:, :4]).item(), abs=1e-5)
+    # a channel masked at some positions only: hand computation of the per-position correlation over what remains
+    mask = torch.ones_like(t, dtype=torch.bool)
+    mask[0, 1, :10] = False
+    mask[0, 3, 10:20] = False
+    tn, pn = t[0].numpy(), p[0].numpy()
+    rs, vs = [], []
+    for j in range(30):
+        keep = mask[0, :, j].numpy()
+        if tn[keep, j].max() <= 5:
+            continue
+        rs.append(hand_pearson(tn[keep, j], pn[keep, j]))
+        vs.append(tn[keep, j].var(ddof=1))
+    expected = (np.array(rs) * np.array(vs)).sum() / (np.sum(vs) + 1e-8)
+    assert PearsonAcrossTasks()(t, p, mask).item() == pytest.approx(expected, abs=1e-5)
+
+
+def test_across_tasks_needs_two_unmasked_channels():
+    t, p = correlated_pair(shape=(1, 3, 20))
+    mask = torch.zeros_like(t, dtype=torch.bool)
+    mask[0, 0, :] = True            # one unmasked channel everywhere: no correlation anywhere
+    assert torch.isnan(PearsonAcrossTasks()(t, p, mask))
+    mask[0, 1, 5:] = True           # two unmasked channels from position 5 on
+    assert PearsonAcrossTasks()(t, p, mask).item() == pytest.approx(PearsonAcrossTasks()(t[:, :2, 5:], p[:, :2, 5:]).item(), abs=1e-5)
+
+
+@pytest.mark.parametrize('MetricCls', METRICS)
+def test_fully_masked_is_nan(MetricCls):
+    t, p = correlated_pair()
+    assert torch.isnan(MetricCls()(t, p, torch.zeros_like(t, dtype=torch.bool)))
+
+
+@pytest.mark.parametrize('MetricCls', METRICS)
+def test_masks_accumulate_across_batches_and_ranks(MetricCls):
+    t, p = correlated_pair(shape=(4, 2, 4, 40))        # 4D: (batch, variants, channels, positions)
+    mask = torch.rand_like(t) > 0.4
+    whole = MetricCls()(t, p, mask).item()
+    first, second, pooled = MetricCls(), MetricCls(), MetricCls()
+    first.update(t[:2], p[:2], mask[:2])
+    second.update(t[2:], p[2:], mask[2:])
+    pooled.merge(first)
+    pooled.merge(second)
+    assert pooled.compute().item() == pytest.approx(whole, abs=1e-4)
+
+
+def test_mask_shape_must_match():
+    t, p = correlated_pair()
+    with pytest.raises(ValueError, match='shape of the targets'):
+        PearsonAcrossPositions()(t, p, torch.ones(2, 4, 59, dtype=torch.bool))

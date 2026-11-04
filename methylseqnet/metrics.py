@@ -49,10 +49,14 @@ class GenomicTensorMetric(ABC):
     The __call__ method is provided as a convenience for one-shot evaluation
     (e.g. per-sample metrics), and should not be used during epoch-level
     accumulation.
+
+    Masks: update and __call__ take an optional boolean mask with the shape of the targets, the same mask that
+    the loss is given. Masked entries (False) are treated as not existing: they take no part in any statistic,
+    whatever targets and predictions hold there. mask=None means every entry counts.
     """
 
     @abstractmethod
-    def update(self, targets: torch.Tensor, predictions: torch.Tensor) -> None:
+    def update(self, targets: torch.Tensor, predictions: torch.Tensor, mask: torch.Tensor = None) -> None:
         """Accumulate sufficient statistics from one batch."""
         pass
 
@@ -77,19 +81,20 @@ class GenomicTensorMetric(ABC):
         """
         pass
 
-    def __call__(self, targets: torch.Tensor, predictions: torch.Tensor) -> torch.Tensor:
+    def __call__(self, targets: torch.Tensor, predictions: torch.Tensor, mask: torch.Tensor = None) -> torch.Tensor:
         """
         One-shot evaluation on a single tensor pair. Resets any existing state,
         accumulates the given tensors, computes the result, then resets again
         to leave the instance clean.
         """
         self.reset()
-        self.update(targets, predictions)
+        self.update(targets, predictions, mask)
         result = self.compute()
         self.reset()
         return result
 
-    def _reshape_inputs(self, targets: torch.Tensor, predictions: torch.Tensor) -> tuple[torch.Tensor,torch.Tensor]:
+    def _reshape_inputs(self, targets: torch.Tensor, predictions: torch.Tensor, mask: torch.Tensor = None) -> tuple:
+        """Returns (targets, predictions, mask) as (num_variants, channels, positions), the mask as bool or None."""
         if targets.ndim not in (3,4) or predictions.ndim not in (3,4):
             raise ValueError(
                 "Both targets and predictions must be 3D (num_variants, channels, positions) "
@@ -97,17 +102,23 @@ class GenomicTensorMetric(ABC):
             )
         if targets.shape != predictions.shape:
             raise ValueError("Targets and predictions must have the same shape.")
+        if mask is not None:
+            if mask.shape != targets.shape:
+                raise ValueError(f"mask must have the shape of the targets {tuple(targets.shape)}, got {tuple(mask.shape)}.")
+            mask = mask.bool()
         if targets.ndim == 4:
             batch, num_variants, channels, positions = targets.shape
             targets = targets.permute(1, 2, 0, 3).reshape(num_variants, channels, batch * positions)
             predictions = predictions.permute(1, 2, 0, 3).reshape(num_variants, channels, batch * positions)
-        return targets, predictions
+            if mask is not None:
+                mask = mask.permute(1, 2, 0, 3).reshape(num_variants, channels, batch * positions)
+        return targets, predictions, mask
 
 class PearsonAcrossPositions(GenomicTensorMetric):
     """
     Computes Pearson correlation across positions for each variant×channel pair, then returns the mean.
     
-    Filtering: Positions with counts ≤ min_counts are excluded from sufficient statistics.
+    Filtering: Positions with counts ≤ min_counts, and masked positions, are excluded from sufficient statistics.
     Returns: Mean correlation across all variant×channel pairs with at least one active position,
              or NaN if no active data exists across all accumulated batches.
 
@@ -149,16 +160,18 @@ class PearsonAcrossPositions(GenomicTensorMetric):
             self.sum_yy = self.sum_yy + other.sum_yy
             self.sum_xy = self.sum_xy + other.sum_xy
 
-    def update(self, targets, predictions):
+    def update(self, targets, predictions, mask=None):
         """
-        targets, predictions: (num_variants, channels, positions)
-        Accumulates sufficient statistics, masking positions where targets <= min_counts.
+        targets, predictions, mask: (num_variants, channels, positions)
+        Accumulates sufficient statistics, leaving out positions where targets <= min_counts and masked positions.
         Shape of accumulated stats: (num_variants * channels,)
         """
-        targets, predictions = self._reshape_inputs(targets, predictions)
+        targets, predictions, mask_in = self._reshape_inputs(targets, predictions, mask)
         t = targets.float().reshape(-1, targets.shape[-1])   # (num_variants*channels, positions)
         p = predictions.float().reshape(-1, targets.shape[-1])
         mask = t > self.min_counts                           # (num_variants*channels, positions)
+        if mask_in is not None:
+            mask = mask & mask_in.reshape(-1, targets.shape[-1])
 
         zeros = torch.zeros_like(t)
         n_new      = mask.float().sum(dim=-1)
@@ -213,7 +226,8 @@ class PearsonAcrossTasks(GenomicTensorMetric):
     Computes Pearson correlation across channels (tasks) for each variant×position pair,
     then returns a variance-weighted mean.
 
-    Filtering: variant×position pairs where all channels have counts ≤ min_counts are dropped.
+    Filtering: variant×position pairs where all unmasked channels have counts ≤ min_counts are dropped, as are
+    pairs with fewer than 2 unmasked channels. Only unmasked channels enter the correlation at a position.
     Weighting: each pair's correlation is weighted by the target variance across channels.
     Returns: variance-weighted mean correlation, or NaN if channels ≤ 1 or no active data.
 
@@ -243,13 +257,13 @@ class PearsonAcrossTasks(GenomicTensorMetric):
         self.weighted_r_sum += other.weighted_r_sum
         self.var_sum += other.var_sum
 
-    def update(self, targets, predictions):
+    def update(self, targets, predictions, mask=None):
         """
-        targets, predictions: (num_variants, channels, positions)
-        Computes per-position cross-channel Pearson r and target variance,
-        then accumulates the variance-weighted sum.
+        targets, predictions, mask: (num_variants, channels, positions)
+        Computes per-position cross-channel Pearson r and target variance, over the channels that are not masked at
+        that position, then accumulates the variance-weighted sum. A position needs at least 2 unmasked channels.
         """
-        targets, predictions = self._reshape_inputs(targets, predictions)
+        targets, predictions, mask = self._reshape_inputs(targets, predictions, mask)
         num_variants, channels, positions = targets.shape
 
         if channels <= 1:
@@ -259,28 +273,33 @@ class PearsonAcrossTasks(GenomicTensorMetric):
         # variant×position pair and correlation runs across channels (rows)
         t = targets.float().permute(1, 0, 2).reshape(channels, -1)  # (C, V*P)
         p = predictions.float().permute(1, 0, 2).reshape(channels, -1)
+        if mask is None:
+            m = torch.ones_like(t, dtype=torch.bool)
+        else:
+            m = mask.permute(1, 0, 2).reshape(channels, -1)
 
-        # Filter: keep only positions where at least one channel > min_counts
-        active = (t > self.min_counts).any(dim=0)  # (V*P,)
+        # Filter: keep only positions where at least one unmasked channel > min_counts, and
+        # where at least two channels are unmasked (a correlation needs two)
+        active = ((t > self.min_counts) & m).any(dim=0) & (m.sum(dim=0) >= 2)  # (V*P,)
         if not active.any():
             return
 
         t = t[:, active]  # (C, n_active)
         p = p[:, active]
+        m = m[:, active].float()
+        n = m.sum(dim=0)  # (n_active,) unmasked channels per position
 
-        # Pearson r across channels (dim=0) at each active position
-        t_mean = t.mean(dim=0, keepdim=True)  # (1, n_active)
-        p_mean = p.mean(dim=0, keepdim=True)
-        t_c = t - t_mean
-        p_c = p - p_mean
+        # Pearson r across the unmasked channels (dim=0) at each active position
+        t_c = (t - (t * m).sum(dim=0, keepdim=True) / n) * m
+        p_c = (p - (p * m).sum(dim=0, keepdim=True) / n) * m
 
         cov = (t_c * p_c).sum(dim=0)                          # (n_active,)
         std_t = torch.sqrt((t_c ** 2).sum(dim=0))
         std_p = torch.sqrt((p_c ** 2).sum(dim=0))
         r = cov / (std_t * std_p + 1e-8)                      # (n_active,)
 
-        # Target variance across channels at each position
-        var_t = t.var(dim=0)                                   # (n_active,)
+        # Target variance across the unmasked channels at each position (unbiased)
+        var_t = (t_c ** 2).sum(dim=0) / (n - 1)               # (n_active,)
 
         # Accumulate
         self.weighted_r_sum += (r * var_t).sum().item()
@@ -289,131 +308,4 @@ class PearsonAcrossTasks(GenomicTensorMetric):
     def compute(self):
         if self.var_sum < 1e-12:
             return torch.tensor(float('nan'))
-        return torch.tensor(self.weighted_r_sum / self.var_sum) 
-
-class CCCAcrossVariants(GenomicTensorMetric):
-    """
-    Computes concordance correlation coefficient (CCC) across variants for each channel×position
-    feature, then returns the mean.
-
-    Filtering: channel×position features where all variants have counts < min_counts are excluded.
-    Returns: mean CCC across all active features, or NaN if num_variants=1 or no active data.
-
-    Sufficient statistics accumulated per channel×position feature (shape: (channels*positions,)),
-    treating the population of variants as the "positions" dimension:
-        n:      total number of variants seen (scalar, same for all features after filtering)
-        sum_x:  sum of target values across variants
-        sum_y:  sum of prediction values across variants
-        sum_xx: sum of squared target values across variants
-        sum_yy: sum of squared prediction values across variants
-        sum_xy: sum of target*prediction products across variants
-
-    Note: unlike PearsonAcrossTasks, the active mask here is per-feature (any variant active),
-    applied consistently across all features — inactive features accumulate zeros and are
-    excluded in compute() rather than being filtered batch-by-batch. This is necessary because
-    a feature inactive in one batch may be active in another.
-    """
-    def __init__(self, min_counts=5):
-        self.min_counts = min_counts
-        self.reset()
-
-    def reset(self):
-        self.n      = 0
-        self.sum_x  = None
-        self.sum_y  = None
-        self.sum_xx = None
-        self.sum_yy = None
-        self.sum_xy = None
-        self.any_active = None   # tracks which features were active in at least one batch
-
-    def merge(self, other: "CCCAcrossVariants") -> None:
-        if other is None or other.sum_x is None:
-            return
-        self.n = self.n + other.n
-        if self.sum_x is None:
-            self.sum_x      = other.sum_x.clone()
-            self.sum_y      = other.sum_y.clone()
-            self.sum_xx     = other.sum_xx.clone()
-            self.sum_yy     = other.sum_yy.clone()
-            self.sum_xy     = other.sum_xy.clone()
-            self.any_active = other.any_active.clone()
-        else:
-            self.sum_x      = self.sum_x  + other.sum_x
-            self.sum_y      = self.sum_y  + other.sum_y
-            self.sum_xx     = self.sum_xx + other.sum_xx
-            self.sum_yy     = self.sum_yy + other.sum_yy
-            self.sum_xy     = self.sum_xy + other.sum_xy
-            self.any_active = self.any_active | other.any_active
-
-    def update(self, targets, predictions):
-        """
-        targets, predictions: (num_variants, channels, positions)
-        Reshapes to (num_variants, channels*positions), accumulates sufficient statistics
-        over the variants dimension per channel×position feature.
-        """
-        targets, predictions = self._reshape_inputs(targets, predictions)
-        num_variants, channels, positions = targets.shape
-
-        t = targets.float().reshape(num_variants, -1)    # (num_variants, channels*positions)
-        p = predictions.float().reshape(num_variants, -1)
-
-        batch_active = (t >= self.min_counts).any(dim=0)  # (channels*positions,)
-
-        # accumulate which features have ever been active
-        if self.any_active is None:
-            self.any_active = batch_active
-        else:
-            self.any_active = self.any_active | batch_active
-
-        # accumulate stats over all features (including inactive ones) —
-        # inactive features will be masked out in compute() via any_active
-        self.n = self.n + num_variants
-
-        sum_x_new  = t.sum(dim=0)          # (channels*positions,)
-        sum_y_new  = p.sum(dim=0)
-        sum_xx_new = (t * t).sum(dim=0)
-        sum_yy_new = (p * p).sum(dim=0)
-        sum_xy_new = (t * p).sum(dim=0)
-
-        if self.sum_x is None:
-            self.sum_x  = sum_x_new
-            self.sum_y  = sum_y_new
-            self.sum_xx = sum_xx_new
-            self.sum_yy = sum_yy_new
-            self.sum_xy = sum_xy_new
-        else:
-            self.sum_x  = self.sum_x  + sum_x_new
-            self.sum_y  = self.sum_y  + sum_y_new
-            self.sum_xx = self.sum_xx + sum_xx_new
-            self.sum_yy = self.sum_yy + sum_yy_new
-            self.sum_xy = self.sum_xy + sum_xy_new
-
-    def compute(self):
-        """
-        Returns mean CCC across all channel×position features that were active in at
-        least one batch. Returns NaN if num_variants=1 or no active features exist.
-        """
-        if self.sum_x is None or self.n <= 1:
-            return torch.tensor(float('nan'))
-        if self.any_active is None or not self.any_active.any():
-            return torch.tensor(float('nan'))
-
-        # restrict to features active in at least one batch
-        s_x  = self.sum_x[self.any_active]
-        s_y  = self.sum_y[self.any_active]
-        s_xx = self.sum_xx[self.any_active]
-        s_yy = self.sum_yy[self.any_active]
-        s_xy = self.sum_xy[self.any_active]
-
-        n      = float(self.n)
-        mean_x = s_x  / n
-        mean_y = s_y  / n
-        var_x  = (s_xx / n - mean_x ** 2).clamp(min=0)
-        var_y  = (s_yy / n - mean_y ** 2).clamp(min=0)
-        cov    = s_xy  / n - mean_x * mean_y
-
-        # CCC = 2*cov / (var_x + var_y + (mean_x - mean_y)^2)
-        mean_diff_sq = (mean_x - mean_y) ** 2
-        ccc = (2 * cov) / (var_x + var_y + mean_diff_sq + 1e-8)
-
-        return ccc.mean()
+        return torch.tensor(self.weighted_r_sum / self.var_sum)

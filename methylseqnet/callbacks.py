@@ -19,7 +19,7 @@ import pyBigWig
 import gin
 
 from methylseqnet import encoding
-from methylseqnet.metrics import GenomicTensorMetric, PearsonAcrossPositions, PearsonAcrossTasks, CCCAcrossVariants
+from methylseqnet.metrics import GenomicTensorMetric, PearsonAcrossPositions, PearsonAcrossTasks
 from methylseqnet.transforms import EncodingSelector
 from methylseqnet.readers import load_sequence, load_track, load_masked_track
 from methylseqnet.tensor_ops import gather_to_rank0
@@ -61,12 +61,16 @@ class ValidationMetricsLogger(Callback):
         # so that accumulation is never mixed across keys
         self.metric_instances: dict[tuple, GenomicTensorMetric] = {}
 
-    def _get_channels_dict(self, pl_module):
+    def _get_channels_dict(self, pl_module, dataset_key):
+        """
+        {data_type: channels} for the tasks of one dataset. The channels are positions in the tensors of that
+        dataset's batches (the 'channel' column of its io_mappings rows), so only the rows of dataset_key are used.
+        """
         channels_dict = {}
         io_mappings_df = pl_module.get_io_mappings_df()
-        for data_type in io_mappings_df['data_type'].unique():
-            channels = io_mappings_df[io_mappings_df['data_type']==data_type]['channel'].tolist()
-            channels_dict[data_type] = channels
+        dataset_df = io_mappings_df[io_mappings_df['dataset_key']==dataset_key]
+        for data_type in dataset_df['data_type'].unique():
+            channels_dict[data_type] = dataset_df[dataset_df['data_type']==data_type]['channel'].tolist()
         if len(channels_dict) == 0 and self.split_by_target_type:
             raise ValueError("split_by_target_type is True but no data types found in io_mappings.")
         return channels_dict
@@ -122,44 +126,44 @@ class ValidationMetricsLogger(Callback):
     def on_validation_batch_end(self, train, pl_module, outputs, batch, batch_idx, dataloader_idx=0):
         targets = pl_module.targets_from_batch(batch)
         targets = targets.detach().cpu()
+        # the mask the loss uses: masked entries take no part in any metric
+        mask = pl_module.mask_from_batch(batch).detach().cpu()
         dataset_key = batch['dataset_key'][0]
         predictions = outputs["predictions"].detach().cpu()
         batch_size = predictions.shape[0]
-        io_mappings_df = pl_module.get_io_mappings_df()
         if self.metrics_per_sample:
             for i in range(batch_size):
                 if self.split_by_target_type:
-                    for data_type, dataset_channels in self._get_channels_dict(pl_module).items():
-                        # check whether this channel is associated with the current sample's dataset_key
-                        if data_type in io_mappings_df[io_mappings_df['dataset_key']==dataset_key]['data_type'].values:
-                            if pl_module.data_types_subset is None or data_type in pl_module.data_types_subset:
-                                sample_predictions = predictions[i,:,dataset_channels,:]
-                                sample_targets = targets[i,:,dataset_channels,:]
-                                for cls in self.metric_classes:
-                                    metric_name = cls.__name__
-                                    metric_value = cls()(sample_targets, sample_predictions)
-                                    self.metric_values_dict[metric_name][f"{dataset_key}_{data_type}"].append(metric_value.item())
+                    for data_type, dataset_channels in self._get_channels_dict(pl_module, dataset_key).items():
+                        if pl_module.data_types_subset is None or data_type in pl_module.data_types_subset:
+                            sample_predictions = predictions[i,:,dataset_channels,:]
+                            sample_targets = targets[i,:,dataset_channels,:]
+                            sample_mask = mask[i,:,dataset_channels,:]
+                            for cls in self.metric_classes:
+                                metric_name = cls.__name__
+                                metric_value = cls()(sample_targets, sample_predictions, sample_mask)
+                                self.metric_values_dict[metric_name][f"{dataset_key}_{data_type}"].append(metric_value.item())
                 else:
                     sample_predictions = predictions[i]
                     sample_targets = targets[i]
+                    sample_mask = mask[i]
                     for cls in self.metric_classes:
                         metric_name = cls.__name__
-                        metric_value = cls()(sample_targets, sample_predictions)
+                        metric_value = cls()(sample_targets, sample_predictions, sample_mask)
                         self.metric_values_dict[metric_name][dataset_key].append(metric_value.item())
         if self.metrics_across_dataset:
             if self.split_by_target_type:
-                for data_type, channels in self._get_channels_dict(pl_module).items():
-                    if data_type not in io_mappings_df[io_mappings_df['dataset_key'] == dataset_key]['data_type'].values:
-                        continue
+                for data_type, channels in self._get_channels_dict(pl_module, dataset_key).items():
                     if pl_module.data_types_subset is not None and data_type not in pl_module.data_types_subset:
                         continue
                     t = targets[..., channels, :]
                     p = predictions[..., channels, :]
+                    m = mask[..., channels, :]
                     for cls in self.metric_classes:
-                        self._get_or_create_instance(cls, dataset_key, data_type).update(t, p)
+                        self._get_or_create_instance(cls, dataset_key, data_type).update(t, p, m)
             else:
                 for cls in self.metric_classes:
-                    self._get_or_create_instance(cls, dataset_key).update(targets, predictions)
+                    self._get_or_create_instance(cls, dataset_key).update(targets, predictions, mask)
 
     def on_validation_epoch_end(self, train, pl_module):
         if self.metrics_per_sample:
