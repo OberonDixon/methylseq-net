@@ -495,14 +495,16 @@ class ConditionedSeqNN(L.LightningModule):
         io_mappings_df = self.get_io_mappings_df()
         self.num_states = {}
         self.cell_type_list_per_dataset = {}
-        cell_type_idx_offset = 0
+        # The conditioning state slot of each state of a dataset is its absolute_cell_type: datasets that share a
+        # state (same state_name, see CompositeDataset.get_io_mappings_str) share the slot. Datasets that share
+        # nothing have consecutive blocks of slots.
         for dataset_key in io_mappings_df['dataset_key'].unique():
-            input_to_outputs_dict_dataset = self.get_input_to_outputs_dict(dataset_key)
+            input_to_outputs_dict_dataset = self.get_input_to_outputs_dict(dataset_key, absolute_and_relative_cell_types=True)
             self.num_states[dataset_key] = len(input_to_outputs_dict_dataset)
-            self.cell_type_list_per_dataset[dataset_key] = [cell_type_idx+cell_type_idx_offset for cell_type_idx in input_to_outputs_dict_dataset.keys()]
-            cell_type_idx_offset += self.num_states[dataset_key]
-        self.num_states['all'] = sum([cell_types for cell_types in self.num_states.values()])
-        self.cell_type_list_per_dataset['all'] = [cell_type for cell_types in self.cell_type_list_per_dataset.values() for cell_type in cell_types]
+            self.cell_type_list_per_dataset[dataset_key] = [absolute for _, absolute in input_to_outputs_dict_dataset.keys()]
+        all_cell_types = sorted(io_mappings_df['absolute_cell_type'].astype(int).unique())
+        self.num_states['all'] = len(all_cell_types)
+        self.cell_type_list_per_dataset['all'] = all_cell_types
         self.dataset_keys = set(self.num_states.keys())
         assert max(io_mappings_df['absolute_channel']) == self.out_tracks - 1, f"Absolute channel counts from io_mappings {max(io_mappings_df['absolute_channel'])+1} does not match out_tracks {self.out_tracks} passed to __init__"
     
@@ -517,6 +519,7 @@ class ConditionedSeqNN(L.LightningModule):
         absolute_and_relative_channels=False,
         ):
         input_to_outputs_dict = defaultdict(list)
+        absolute_channels_seen = defaultdict(set)
         for _,io_mappings_row in self.get_io_mappings_df().iterrows():
             if dataset_key == 'all':
                 if absolute_and_relative_cell_types:
@@ -533,7 +536,10 @@ class ConditionedSeqNN(L.LightningModule):
                         )
                 else:
                     channel = int(io_mappings_row['absolute_channel'])
-                input_to_outputs_dict[cell_type].append(channel)
+                # a task shared by several datasets is one channel of its state, listed once
+                if int(io_mappings_row['absolute_channel']) not in absolute_channels_seen[cell_type]:
+                    absolute_channels_seen[cell_type].add(int(io_mappings_row['absolute_channel']))
+                    input_to_outputs_dict[cell_type].append(channel)
             elif io_mappings_row['dataset_key']==dataset_key:
                 if absolute_and_relative_cell_types:
                     cell_type = (

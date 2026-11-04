@@ -15,6 +15,7 @@ import inspect
 import gc
 import bisect
 import random
+import warnings
 
 class CompositeDataset(Dataset):
     """
@@ -108,19 +109,107 @@ class CompositeDataset(Dataset):
         return sample
 
     def get_io_mappings_str(self):
+        """
+        The io_mappings of all datasets as one table (tab-separated string), with each row's absolute_channel (the
+        output channel of the model) and absolute_cell_type (the conditioning state slot of the model), cached after
+        the first call.
+
+        What defines a task: the state_name and the data_type of an io_mappings row DEFINE a task, and the model has
+        one output channel per task. So two rows, in the same dataset or in different datasets, with the same
+        state_name and the same data_type are the same task: they share one absolute_channel, i.e. they are
+        supervised through the same output of the model. To make something a different task, at least one of
+        state_name and data_type has to differ. Likewise the state_name alone defines a conditioning state: rows with
+        the same state_name share one absolute_cell_type, since a state_name is the unique name of the cells (or
+        other biological state) that the model is conditioned on. This is how datasets that describe the same
+        cells in different ways, such as a phased and an unphased preprocessing of the same cell lines, jointly
+        train one set of tasks.
+
+        Sharing needs a state_name column. Datasets whose io_mappings have no state_name column, as with files
+        preprocessed by versions that did not record it, never share: all of their channels and states are their
+        own, numbered after those of the datasets before them in dataset_dict. Datasets with disjoint tasks are
+        therefore simply numbered one after the other.
+
+        The relative 'channel' and 'cell_type' columns, which index into one dataset, never change. Tracks of a
+        dataset that has several tracks of one data_type for a state (unmerged per-file labels) are not one
+        task per (state_name, data_type), so they are not shared. The tasks and states shared between datasets
+        are reported when the table is built.
+        """
+        if getattr(self, '_io_mappings_str', None) is not None:
+            return self._io_mappings_str
         dfs = []
-        channel_offset = 0
-        cell_type_offset = 0
+        absolute_channels = {}      # (state_name, data_type) -> absolute channel, of the tasks seen so far
+        absolute_cell_types = {}    # state_name -> absolute cell type, of the states seen so far
+        num_channels = 0
+        num_cell_types = 0
+        shared_report = []
         for key, dataset in self.dataset_dict.items():
-            df = dataset.get_io_mappings_df()
+            df = dataset.get_io_mappings_df().copy()
+            named = 'state_name' in df.columns
+            if named:
+                df['state_name'] = df['state_name'].where(df['state_name'].notna(), '').astype(str).str.strip()
+                unnamed = df['state_name'] == ''
+            else:
+                unnamed = pd.Series(True, index=df.index)
+
+            # conditioning states: one absolute cell type per relative cell type, shared by state_name
+            cell_type_map = {}
+            num_shared_states = 0
+            for cell_type in sorted(df['cell_type'].unique()):
+                rows = df[df['cell_type'] == cell_type]
+                name = None
+                if named and not unnamed[rows.index].any():
+                    names = rows['state_name'].unique()
+                    if len(names) > 1:
+                        raise ValueError(f"Dataset '{key}': cell_type {cell_type} has several state_names {list(names)}; "
+                                         "a conditioning state has exactly one state_name.")
+                    name = names[0]
+                if name is not None and name in absolute_cell_types:
+                    cell_type_map[cell_type] = absolute_cell_types[name]
+                    num_shared_states += 1
+                else:
+                    cell_type_map[cell_type] = num_cell_types
+                    num_cell_types += 1
+                    if name is not None:
+                        absolute_cell_types[name] = cell_type_map[cell_type]
+            if named:
+                for name, group in df[~unnamed].groupby('state_name'):
+                    if group['cell_type'].nunique() > 1:
+                        raise ValueError(f"Dataset '{key}': state_name '{name}' is used by several cell_types "
+                                         f"{sorted(group['cell_type'].unique())}; a state_name names exactly one conditioning state.")
+
+            # tasks: one absolute channel per relative channel, shared by (state_name, data_type)
+            duplicated = pd.Series(False, index=df.index)
+            if named:
+                duplicated = df.duplicated(['state_name', 'data_type'], keep=False) & ~unnamed
+            if duplicated.any():
+                warnings.warn(f"Dataset '{key}' has several tracks with the same state_name and data_type "
+                              f"({int(duplicated.sum())} tracks, e.g. unmerged per-file labels): they are not shared with other datasets.")
+            channel_map = {}
+            num_shared_channels = 0
+            for _, row in df.sort_values('channel').iterrows():
+                task = (row['state_name'], row['data_type']) if named and not unnamed[row.name] and not duplicated[row.name] else None
+                if task is not None and task in absolute_channels:
+                    channel_map[row['channel']] = absolute_channels[task]
+                    num_shared_channels += 1
+                else:
+                    channel_map[row['channel']] = num_channels
+                    num_channels += 1
+                    if task is not None:
+                        absolute_channels[task] = channel_map[row['channel']]
+
             df.insert(0, 'dataset_key', key)
-            df.insert(1, 'absolute_channel', df['channel'] + channel_offset)
-            df.insert(2, 'absolute_cell_type', df['cell_type'] + cell_type_offset)
+            df.insert(1, 'absolute_channel', df['channel'].map(channel_map))
+            df.insert(2, 'absolute_cell_type', df['cell_type'].map(cell_type_map))
             dfs.append(df)
-            channel_offset += df['channel'].max() + 1
-            cell_type_offset += df['cell_type'].max() + 1
+            if num_shared_channels or num_shared_states:
+                shared_report.append(f"dataset '{key}': {num_shared_channels} of {len(df)} tasks and "
+                                     f"{num_shared_states} of {len(cell_type_map)} conditioning states shared with earlier datasets")
         combined_df = pd.concat(dfs, ignore_index=True)
-        return combined_df.to_csv(sep='\t', index=False)
+        if shared_report:
+            print("Datasets share tasks (rows with the same state_name and data_type) and states (same state_name): "
+                  + "; ".join(shared_report), file=sys.stderr)
+        self._io_mappings_str = combined_df.to_csv(sep='\t', index=False)
+        return self._io_mappings_str
 
 @gin.register
 @gin.configurable
