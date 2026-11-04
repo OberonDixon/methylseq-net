@@ -13,6 +13,20 @@ FEATURE_MODULATION_OPS = {
     ),
 }
 
+def gather_across_ranks(obj) -> list:
+    """
+    Gather `obj` from every DDP rank via all_gather_object, returning a list with one entry per rank (or a
+    single-element list containing just `obj` when not running distributed). Used to pool per-rank epoch state
+    (such as the running sums of a metric) so the statistic is computed once over the combined data of all ranks,
+    rather than averaging each rank's own result, which is not the same statistic when ranks see unequal amounts
+    of data. This is a collective: every rank must call it the same number of times, in the same order.
+    """
+    if not (dist.is_available() and dist.is_initialized()):
+        return [obj]
+    gathered = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered, obj)
+    return gathered
+
 def gather_to_rank0(data, world_size=None, rank=None):
     """
     Gather data from all ranks to rank 0.
@@ -226,3 +240,20 @@ def mask_normalized_rolling_average(input: torch.Tensor, mask: torch.Tensor, win
     smoothed = torch.nan_to_num((smoothed / mask_sum),nan=1,posinf=1)
     return smoothed
     
+def cpg_density(sequence: torch.Tensor, bin_size: int) -> torch.Tensor:
+    """
+    CpG density per bin: the fraction of the positions of each bin that start a CpG dinucleotide.
+
+    Args:
+        sequence: one-hot DNA of shape (N, 4, L), with the channels in the order A, C, G, T. A CpG is a C
+            followed by a G.
+        bin_size: positions per bin. Positions after the last full bin are dropped.
+
+    Returns:
+        (N, L // bin_size) densities between 0 and 1.
+    """
+    cpgs = (sequence[:, 1, :-1].bool() & sequence[:, 2, 1:].bool()).float()
+    cpgs = F.pad(cpgs, (0, 1), value=0)
+    num_bins = sequence.shape[2] // bin_size
+    cpgs_binned = cpgs[:, :num_bins * bin_size].reshape(cpgs.shape[0], num_bins, bin_size)
+    return cpgs_binned.sum(dim=2) / bin_size

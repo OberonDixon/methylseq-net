@@ -23,7 +23,7 @@ from pathlib import Path
 from methylseqnet.layers import ActivationCapture
 from methylseqnet.losses import MaskedLoss, PoissonLoss, LogL1Loss, BCELoss, OrthogonalityLoss, MSELoss
 from methylseqnet.pretrained import basenji2_pytorch, borzoi_pytorch, alphagenome_pytorch
-from methylseqnet.tensor_ops import FEATURE_MODULATION_OPS
+from methylseqnet.tensor_ops import FEATURE_MODULATION_OPS, cpg_density
 from methylseqnet.hub import release_checkpoint_path, DEFAULT_REPO, DEFAULT_BASE, DEFAULT_VERSION
 
 gin.register(nn.Softplus)
@@ -597,13 +597,7 @@ class ConditionedSeqNN(L.LightningModule):
 
     def _sequence_encoder_forward(self, sequence):
         if 'cpg_density' in self.supplemental_predict_outputs:
-            bin_size = self.total_stride
-            cpgs = (sequence[:,1,:-1].bool() & sequence[:,2,1:].bool()).float()
-            cpgs = torch.nn.functional.pad(cpgs, (0, 1), value=0)
-            num_bins = sequence.shape[2] // bin_size
-            cpgs_binned = cpgs[:, :num_bins*bin_size].reshape(cpgs.shape[0], num_bins, bin_size)
-            cpg_density = cpgs_binned.sum(dim=2) / bin_size
-            self.hooked_supplemental_outputs['cpg_density'] = self.crop_targets(cpg_density)
+            self.hooked_supplemental_outputs['cpg_density'] = self.crop_targets(cpg_density(sequence, self.total_stride))
         embeddings = self.sequence_encoder(sequence)
         return embeddings
 

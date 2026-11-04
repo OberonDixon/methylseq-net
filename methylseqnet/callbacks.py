@@ -1,6 +1,7 @@
 import h5py
 import os
 import tempfile
+import warnings
 from collections import defaultdict
 from io import StringIO
 import psutil
@@ -19,10 +20,10 @@ import pyBigWig
 import gin
 
 from methylseqnet import encoding
-from methylseqnet.metrics import GenomicTensorMetric, PearsonAcrossPositions, PearsonAcrossTasks
+from methylseqnet.metrics import GenomicTensorMetric, PearsonAcrossPositions, PearsonAcrossTasks, FeatureVarianceExplained
 from methylseqnet.transforms import EncodingSelector
 from methylseqnet.readers import load_sequence, load_track, load_masked_track
-from methylseqnet.tensor_ops import gather_to_rank0
+from methylseqnet.tensor_ops import gather_to_rank0, gather_across_ranks, cpg_density
 from methylseqnet.writers import HDF5PredictionWriter
 from methylseqnet.predict import Predictor
 
@@ -80,24 +81,6 @@ class ValidationMetricsLogger(Callback):
         if key not in self.metric_instances:
             self.metric_instances[key] = cls()  # gin injects parameters at construction time
         return self.metric_instances[key]
-
-    def _gather_across_ranks(self, obj) -> list:
-        """
-        Gather `obj` from every DDP rank via all_gather_object, returning a list with one
-        entry per rank (or a single-element list containing just `obj` when not running
-        distributed). Used to pool per-rank epoch-accumulated state (a GenomicTensorMetric
-        instance, or a list of per-sample values) so the true statistic can be computed once
-        over the combined data from every rank, rather than averaging each rank's
-        independently-computed local result — which is not the same statistic when ranks
-        see unequal amounts of data (e.g. a dataset_key some ranks' shard doesn't contain
-        this epoch at all). Must be called identically (same key order) on every rank, which
-        on_validation_epoch_start already guarantees by pre-creating every key on every rank.
-        """
-        if not (dist.is_available() and dist.is_initialized()):
-            return [obj]
-        gathered = [None] * dist.get_world_size()
-        dist.all_gather_object(gathered, obj)
-        return gathered
 
     def on_validation_epoch_start(self, train, pl_module):
         for instance in self.metric_instances.values():
@@ -176,7 +159,7 @@ class ValidationMetricsLogger(Callback):
                         # averaging each rank's own nanmean, so the logged value is the true mean
                         # over every sample seen this epoch (across all ranks), not a mean-of-means
                         # that implicitly weights ranks equally regardless of how much data each saw.
-                        pooled_values = [v for rank_values in self._gather_across_ranks(metric_values) for v in rank_values]
+                        pooled_values = [v for rank_values in gather_across_ranks(metric_values) for v in rank_values]
                         mean_metric_value = float(np.nanmean(pooled_values))
                         # valid_values = [v for v in metric_values if not np.isnan(v)]
                         # if len(valid_values) == 0:
@@ -189,7 +172,7 @@ class ValidationMetricsLogger(Callback):
                 # independently-computed local result (not the same statistic when ranks see
                 # unequal data, e.g. a dataset_key some ranks' shard doesn't contain this epoch).
                 pooled = type(instance)()
-                for rank_instance in self._gather_across_ranks(instance):
+                for rank_instance in gather_across_ranks(instance):
                     pooled.merge(rank_instance)
                 result = pooled.compute().item()
                 if data_type is not None:
@@ -201,6 +184,120 @@ class ValidationMetricsLogger(Callback):
         # clear per-sample accumulation for next epoch; metric_instances are reset
         # at epoch_start rather than here so state is inspectable after training ends
         self.metric_values_dict = defaultdict(dict)
+
+@gin.configurable
+class RepresentationVarianceExplainedByCpGLogger(Callback):
+    """
+    Logs how much of the variance of each sequence representation CpG density explains, at the active sites of the
+    validation data.
+
+    The model has two sequence representations that depend on the sequence alone: the conditional one, which is
+    modulated by the conditioning state, and the unconditional one, which is not. For each of them this logs the
+    fraction of the total variance of its features across the active sites that is explained by CpG density (see
+    FeatureVarianceExplained): sum_h(r_h**2 * v_h) / sum_h(v_h), with r_h the correlation of feature h with CpG
+    density and v_h its variance. Both are statistics over all validation positions pooled, which are accumulated
+    in running sums, so no representation is stored.
+
+    Active sites are the bins where the largest unmasked label of the `active_data_type` tasks of a batch's dataset
+    is above `active_site_threshold`. Batches of datasets without tasks of that data type take no part. CpG
+    density is that of the model's input sequence in bins of the model's total_stride.
+
+    Logged at the end of each validation epoch (NaN where a value does not exist):
+        val/cond_rep_variance_explained_by_cpg: for the conditional representation.
+        val/uncond_rep_variance_explained_by_cpg: for the unconditional representation.
+        val/rep_variance_explained_by_cpg_ratio: the conditional value divided by the unconditional one.
+        val/cpg_active_bins: the number of active-site bins the values are computed from.
+    A representation is NaN if the model has no layers for it (the representation would just be the sequence
+    embedding), if its length does not match the labels' bins, or if no active site was seen.
+    """
+
+    REPRESENTATIONS = {
+        'cond': ('conditional', 'capture_conditional_seq_rep', 'embeddings_to_conditional_seq_rep'),
+        'uncond': ('unconditional', 'capture_unconditional_seq_rep', 'embeddings_to_unconditional_seq_rep'),
+    }
+
+    def __init__(self, active_data_type='ATAC-seq', active_site_threshold=15):
+        super().__init__()
+        self.active_data_type = active_data_type
+        self.active_site_threshold = active_site_threshold
+        self.statistics = {name: FeatureVarianceExplained() for name in self.REPRESENTATIONS}
+        self._captured = {name: [] for name in self.REPRESENTATIONS}
+        self._hook_handles = []
+        self._unusable = set()
+
+    def _representation_exists(self, pl_module, name):
+        """Whether the model has layers for the representation (without them it is just the sequence embedding)."""
+        return len(getattr(pl_module, self.REPRESENTATIONS[name][2])) > 0
+
+    def _active_channels(self, pl_module, dataset_key):
+        io_mappings_df = pl_module.get_io_mappings_df()
+        dataset_df = io_mappings_df[(io_mappings_df['dataset_key'] == dataset_key) & (io_mappings_df['data_type'] == self.active_data_type)]
+        return dataset_df['channel'].tolist()
+
+    def on_validation_epoch_start(self, train, pl_module):
+        for statistic in self.statistics.values():
+            statistic.reset()
+        # the model computes the representations in its forward pass; keep a reference to each variant's
+        for name, (_, capture_attribute, _) in self.REPRESENTATIONS.items():
+            if self._representation_exists(pl_module, name):
+                capture_module = getattr(pl_module, capture_attribute)
+                self._hook_handles.append(
+                    capture_module.register_forward_hook(lambda module, inputs, output, name=name: self._captured[name].append(output.detach()))
+                )
+
+    def on_validation_batch_start(self, train, pl_module, batch, batch_idx, dataloader_idx=0):
+        for captured in self._captured.values():
+            captured.clear()
+
+    def on_validation_batch_end(self, train, pl_module, outputs, batch, batch_idx, dataloader_idx=0):
+        captured = {name: reps for name, reps in self._captured.items() if len(reps) > 0}
+        self._captured = {name: [] for name in self.REPRESENTATIONS}
+        active_channels = self._active_channels(pl_module, batch['dataset_key'][0])
+        if len(active_channels) == 0 or len(captured) == 0:
+            return
+        sequence = batch['sequence']
+        targets = pl_module.targets_from_batch(batch)[:, :, active_channels, :]
+        mask = pl_module.mask_from_batch(batch)[:, :, active_channels, :]
+        for variant_idx in range(sequence.shape[1]):
+            densities = pl_module.crop_targets(cpg_density(sequence[:, variant_idx], pl_module.total_stride))  # (N, bins)
+            masked_targets = torch.where(mask[:, variant_idx], targets[:, variant_idx], torch.full_like(targets[:, variant_idx], float('-inf')))
+            active = masked_targets.amax(dim=1) > self.active_site_threshold  # (N, bins)
+            for name, reps in captured.items():
+                if name in self._unusable or variant_idx >= len(reps):
+                    continue
+                rep = pl_module.crop_outputs(reps[variant_idx])  # (N, features, bins)
+                if rep.shape[-1] != active.shape[-1]:
+                    warnings.warn(
+                        f"RepresentationVarianceExplainedByCpGLogger: the {self.REPRESENTATIONS[name][0]} representation has {rep.shape[-1]} bins but the labels "
+                        f"have {active.shape[-1]}; its variance explained by CpG density is not computed."
+                    )
+                    self._unusable.add(name)
+                    continue
+                self.statistics[name].update(rep.permute(1, 0, 2)[:, active], densities[active])
+
+    def on_validation_epoch_end(self, train, pl_module):
+        for handle in self._hook_handles:
+            handle.remove()
+        self._hook_handles = []
+        # pool the sums of every rank (each rank's shard of the validation data) before computing the values
+        values = {}
+        active_bins = 0
+        for name in self.REPRESENTATIONS:
+            pooled = FeatureVarianceExplained()
+            for rank_statistic in gather_across_ranks(self.statistics[name].cpu()):
+                pooled.merge(rank_statistic)
+            exists = self._representation_exists(pl_module, name) and name not in self._unusable
+            values[name] = pooled.variance_explained_by_variable if exists else float('nan')
+            if exists:
+                active_bins = max(active_bins, pooled.n)
+        cond, uncond = values['cond'], values['uncond']
+        ratio = cond / uncond if uncond == uncond and uncond != 0 else float('nan')  # NaN if either is NaN or uncond is 0
+        pl_module.log("val/cond_rep_variance_explained_by_cpg", cond, sync_dist=False)
+        pl_module.log("val/uncond_rep_variance_explained_by_cpg", uncond, sync_dist=False)
+        pl_module.log("val/rep_variance_explained_by_cpg_ratio", ratio, sync_dist=False)
+        pl_module.log("val/cpg_active_bins", float(active_bins), sync_dist=False)
+
+
 
 class GPUMemoryLogger(Callback):
     def __init__(self, log_interval=10):

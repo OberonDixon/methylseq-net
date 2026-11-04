@@ -309,3 +309,148 @@ class PearsonAcrossTasks(GenomicTensorMetric):
         if self.var_sum < 1e-12:
             return torch.tensor(float('nan'))
         return torch.tensor(self.weighted_r_sum / self.var_sum)
+
+
+class FeatureVarianceExplained:
+    """
+    How much of the variance of a set of features one variable explains, accumulated from running sums so that the
+    features never have to be kept in memory.
+
+    Like the metrics in this module it accumulates with `update`, combines shards with `merge` and starts over with
+    `reset`. It is not a GenomicTensorMetric: it takes features and one variable rather than targets and
+    predictions, and gives per-feature results as well as one number.
+
+    The features are the rows of a representation (for example a sequence representation with one row per channel),
+    sampled at a set of positions; the variable is a value at the same positions (for example CpG density). Each
+    feature h has a variance v_h across the positions and a Pearson correlation r_h with the variable. The variance
+    of the features explained by the variable is
+
+        sum_h(r_h**2 * v_h) / sum_h(v_h),
+
+    the fraction of the total feature variance that is linearly explained by the variable, feature by feature (not a
+    joint regression of all features at once). The per-feature `correlation` and `variance` are available for
+    plots that show every feature, such as variance against correlation or cumulative ranked variance explained.
+    Variances are population variances (no degrees-of-freedom correction).
+
+    Usage: call `update` with any number of batches of positions, then read the results. Instances built on
+    separate shards of the positions combine with `merge`. The sums are kept in float64 on the device of the data.
+    """
+
+    _ROUNDING = 1e-12  # variances below this fraction of the squared mean are rounding error of the sums
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self) -> None:
+        self.n = 0
+        self._sum_x = None   # (features,) sum of each feature
+        self._sum_xx = None  # (features,) sum of squares of each feature
+        self._sum_xy = None  # (features,) sum of feature * variable
+        self._sum_y = 0.0
+        self._sum_yy = 0.0
+
+    @property
+    def num_features(self):
+        return None if self._sum_x is None else self._sum_x.shape[0]
+
+    def update(self, features, values) -> None:
+        """
+        Args:
+            features: (num_features, positions) array or tensor.
+            values: (positions,) array or tensor, the variable at the same positions.
+        """
+        x = torch.as_tensor(features).detach().to(torch.float64)
+        y = torch.as_tensor(values, device=x.device).detach().to(torch.float64)
+        if x.ndim != 2 or y.ndim != 1 or x.shape[1] != y.shape[0]:
+            raise ValueError(f"features must be (num_features, positions) and values (positions,), got {tuple(x.shape)} and {tuple(y.shape)}")
+        if self._sum_x is not None and x.shape[0] != self._sum_x.shape[0]:
+            raise ValueError(f"expected {self._sum_x.shape[0]} features, got {x.shape[0]}")
+        if y.shape[0] == 0:
+            return
+        if self._sum_x is None:
+            zeros = torch.zeros(x.shape[0], dtype=torch.float64, device=x.device)
+            self._sum_x, self._sum_xx, self._sum_xy = zeros.clone(), zeros.clone(), zeros.clone()
+        self.n += y.shape[0]
+        self._sum_x = self._sum_x + x.sum(dim=1)
+        self._sum_xx = self._sum_xx + (x * x).sum(dim=1)
+        self._sum_xy = self._sum_xy + x @ y
+        self._sum_y += y.sum().item()
+        self._sum_yy += (y * y).sum().item()
+
+    def merge(self, other: "FeatureVarianceExplained") -> None:
+        """Add the positions accumulated in `other`; `other` is unchanged."""
+        if other.n == 0:
+            return
+        if self.n == 0:
+            self._sum_x, self._sum_xx, self._sum_xy = other._sum_x.clone(), other._sum_xx.clone(), other._sum_xy.clone()
+        else:
+            if other.num_features != self.num_features:
+                raise ValueError(f"cannot merge instances of {self.num_features} and {other.num_features} features")
+            device = self._sum_x.device
+            self._sum_x = self._sum_x + other._sum_x.to(device)
+            self._sum_xx = self._sum_xx + other._sum_xx.to(device)
+            self._sum_xy = self._sum_xy + other._sum_xy.to(device)
+        self.n += other.n
+        self._sum_y += other._sum_y
+        self._sum_yy += other._sum_yy
+
+    def cpu(self) -> "FeatureVarianceExplained":
+        """Move the sums to the CPU (for example before sending them to other processes); returns self."""
+        if self._sum_x is not None:
+            self._sum_x, self._sum_xx, self._sum_xy = self._sum_x.cpu(), self._sum_xx.cpu(), self._sum_xy.cpu()
+        return self
+
+    @property
+    def variance(self) -> torch.Tensor:
+        """
+        (num_features,) variance of each feature across the accumulated positions. A feature that is constant
+        has variance 0 exactly: variances that are only rounding error of the running sums (below 1e-12 of the
+        squared mean) are set to 0.
+        """
+        self._require_data()
+        mean = self._sum_x / self.n
+        variance = self._sum_xx / self.n - mean * mean
+        return torch.where(variance <= self._ROUNDING * mean * mean, torch.zeros_like(variance), variance)
+
+    @property
+    def variable_variance(self) -> float:
+        """The variance of the variable across the accumulated positions (0 if it is constant)."""
+        self._require_data()
+        mean = self._sum_y / self.n
+        variance = self._sum_yy / self.n - mean * mean
+        return 0.0 if variance <= self._ROUNDING * mean * mean else variance
+
+    @property
+    def covariance(self) -> torch.Tensor:
+        """(num_features,) covariance of each feature with the variable (0 for a constant feature)."""
+        self._require_data()
+        covariance = self._sum_xy / self.n - (self._sum_x / self.n) * (self._sum_y / self.n)
+        return torch.where(self.variance == 0, torch.zeros_like(covariance), covariance)
+
+    @property
+    def correlation(self) -> torch.Tensor:
+        """(num_features,) Pearson correlation of each feature with the variable; NaN where either has no variance."""
+        variable_variance = self.variable_variance
+        variance = self.variance
+        if variable_variance == 0:
+            return torch.full_like(variance, float('nan'))
+        correlation = self.covariance / torch.sqrt(variance * variable_variance)
+        return torch.where(variance == 0, torch.full_like(correlation, float('nan')), correlation)
+
+    @property
+    def variance_explained_by_variable(self) -> float:
+        """
+        The fraction of the total feature variance explained by the variable, sum(r**2 * v) / sum(v), between 0
+        and 1. NaN if there are fewer than two positions or the features or the variable have no variance.
+        """
+        if self.n < 2 or self.variable_variance == 0:
+            return float('nan')
+        total_variance = self.variance.sum().item()
+        if total_variance == 0:
+            return float('nan')
+        # r**2 * v = cov**2 / var(variable), which is also right for features without variance (they add 0)
+        return ((self.covariance ** 2).sum().item() / self.variable_variance) / total_variance
+
+    def _require_data(self):
+        if self.n == 0:
+            raise ValueError("no positions have been accumulated")
