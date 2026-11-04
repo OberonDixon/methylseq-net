@@ -117,10 +117,38 @@ def interp(x: torch.Tensor, xp: torch.Tensor, fp: torch.Tensor, dim: int=-1, ext
     
     return values.movedim(-1, dim)
 
+def _interpolate_between_valid_points(values: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    """
+    Linearly interpolate each row of values [B, L] between the entries where valid [B, L] is True, holding the first and last
+    valid value constant beyond the valid points. A row without valid entries is all zeros.
+
+    Rows can have different numbers of valid entries. The control points of each row are padded to the longest row with
+    positions beyond the sequence (L, L+1, ...), which keeps them increasing as interp needs, carrying the row's last valid
+    value, so that the padding adds no variation within the sequence. Each row is interpolated on its own points only, so a
+    row's result does not depend on the other rows.
+    """
+    B, L = values.shape
+    counts = valid.sum(dim=1)
+    max_points = int(counts.max().item())
+    if max_points == 0:
+        return torch.zeros((B, L), device=values.device)
+    rows, columns = valid.nonzero(as_tuple=True)
+    rank = valid.long().cumsum(dim=1)[rows, columns] - 1  # position of each valid entry among the valid entries of its row
+    slots = torch.arange(max_points, device=values.device)
+    xp = (L + slots).float().expand(B, max_points).clone()
+    fp = torch.zeros((B, max_points), device=values.device)
+    xp[rows, rank] = columns.float()
+    fp[rows, rank] = values[rows, columns].float()
+    last_value = fp.gather(1, (counts - 1).clamp(min=0).unsqueeze(1))
+    fp = torch.where(slots.unsqueeze(0) >= counts.unsqueeze(1), last_value.expand(B, max_points), fp)
+    all_idx = torch.arange(L, device=values.device).expand(B, L)
+    return interp(all_idx.float(), xp, fp, dim=-1, extrapolate='constant')
+
 def interpolate_stranded_methylation(x: torch.Tensor) -> torch.Tensor:
     """
     Linearly interpolate methylation values across CpG sites on both strands,
-    using only valid C or G sites (with CpG context) as anchors.
+    using only valid C or G sites (with CpG context) as anchors. Each row of the batch is interpolated on its own
+    sites, whatever the numbers of sites of the other rows.
     
     x: [B, C, L] tensor with:
         - channel 1: C one-hot
@@ -130,47 +158,21 @@ def interpolate_stranded_methylation(x: torch.Tensor) -> torch.Tensor:
         - channel 6: CpG site indicator
 
     Returns:
-        x: same shape, with channels 4 and 5 replaced by interpolated values
+        [B, 2, L] interpolated values of the forward and the reverse strand
     """
     B, C, L = x.shape
-    all_idx = torch.arange(L, device=x.device).expand(B, L)
-
-    # Build masks for valid C and G sites
     is_valid_c = (x[:, 1, :] > 0) & (x[:, 6, :] > 0)
     is_valid_g = (x[:, 2, :] > 0) & (x[:, 6, :] > 0)
-
-    # Get counts per batch to pad correctly
-    max_c = is_valid_c.sum(dim=1).max().item()
-    max_g = is_valid_g.sum(dim=1).max().item()
-
-    # Initialize padded xp/fp for both strands
-    xp_c = torch.full((B, max_c), -1.0, device=x.device)
-    fp_c = torch.zeros((B, max_c), device=x.device)
-
-    xp_g = torch.full((B, max_g), -1.0, device=x.device)
-    fp_g = torch.zeros((B, max_g), device=x.device)
-
-    for b in range(B):
-        idx_c = is_valid_c[b].nonzero(as_tuple=True)[0]
-        idx_g = is_valid_g[b].nonzero(as_tuple=True)[0]
-
-        xp_c[b, :len(idx_c)] = idx_c.float()
-        fp_c[b, :len(idx_c)] = x[b, 4, idx_c]
-
-        xp_g[b, :len(idx_g)] = idx_g.float()
-        fp_g[b, :len(idx_g)] = x[b, 5, idx_g]
-
-    # Interpolate both strands
-    output_two_strands = torch.zeros((B,2,L))
-    output_two_strands[:, 0, :] = interp(all_idx.float(), xp_c, fp_c, dim=-1, extrapolate='constant')
-    output_two_strands[:, 1, :] = interp(all_idx.float(), xp_g, fp_g, dim=-1, extrapolate='constant')
-
+    output_two_strands = torch.zeros((B, 2, L), device=x.device)
+    output_two_strands[:, 0, :] = _interpolate_between_valid_points(x[:, 4, :], is_valid_c)
+    output_two_strands[:, 1, :] = _interpolate_between_valid_points(x[:, 5, :], is_valid_g)
     return output_two_strands
 
 def interpolate_collapsed_methylation(x: torch.Tensor) -> torch.Tensor:
     """
     Collapse stranded methylation (channels 4 & 5) into a single signal.
-    Sum both strands at CpG positions (channel 6 > 0), and interpolate across sequence.
+    Sum both strands at CpG positions (channel 6 > 0), and interpolate across sequence. Each row of the batch is
+    interpolated on its own CpG sites, whatever the numbers of sites of the other rows.
 
     Args:
         x: Tensor of shape [B, C, L], where:
@@ -182,25 +184,10 @@ def interpolate_collapsed_methylation(x: torch.Tensor) -> torch.Tensor:
         Tensor of shape [B, 1, L] with interpolated, combined methylation
     """
     B, C, L = x.shape
-    all_idx = torch.arange(L, device=x.device).expand(B, L)
-
     methyl_mask = x[:, 6, :] > 0
     methyl_sum = (x[:, 4, :] + x[:, 5, :]) * methyl_mask
-
-    max_points = methyl_mask.sum(dim=1).max().item()
-    xp = torch.full((B, max_points), -1.0, device=x.device)
-    fp = torch.zeros((B, max_points), device=x.device)
-
-    for b in range(B):
-        idx = methyl_mask[b].nonzero(as_tuple=True)[0]
-        xp[b, :len(idx)] = idx.float()
-        fp[b, :len(idx)] = methyl_sum[b, idx]
-
-    interpolated = interp(all_idx.float(), xp, fp, dim=-1, extrapolate='constant')
-
-    output_one_strand = torch.zeros((B,1,L), device=x.device)
-    output_one_strand[:, 0, :] = interpolated
-
+    output_one_strand = torch.zeros((B, 1, L), device=x.device)
+    output_one_strand[:, 0, :] = _interpolate_between_valid_points(methyl_sum, methyl_mask)
     return output_one_strand
 
 def interpolate_methyl_with_mask(methyl_sum: torch.Tensor, methyl_mask: torch.Tensor) -> torch.Tensor:
@@ -211,20 +198,7 @@ def interpolate_methyl_with_mask(methyl_sum: torch.Tensor, methyl_mask: torch.Te
     elif methyl_sum.ndim == 1:
         methyl_sum = methyl_sum.unsqueeze(0)  # Ensure shape is [B, L]
         methyl_mask = methyl_mask.unsqueeze(0)  # Ensure shape is [B, L]
-    B, L = methyl_sum.shape
-    all_idx = torch.arange(L, device=methyl_sum.device).expand(B, L)
-
-    max_points = int(methyl_mask.sum(dim=1).max().item())
-    xp = torch.full((B, max_points), -1.0, device=methyl_sum.device)
-    fp = torch.zeros((B, max_points), device=methyl_sum.device)
-
-    for b in range(B):
-        idx = methyl_mask[b].nonzero(as_tuple=True)[0]
-        xp[b, :len(idx)] = idx.float()
-        fp[b, :len(idx)] = methyl_sum[b, idx]
-
-    interpolated = interp(all_idx.float(), xp, fp, dim=-1, extrapolate='constant')
-    return interpolated
+    return _interpolate_between_valid_points(methyl_sum, methyl_mask.bool())
 
 def tensor_rolling_average(input: torch.Tensor, window_size: int) -> torch.Tensor:
     kernel = torch.ones(1, 1, window_size, device=input.device)
