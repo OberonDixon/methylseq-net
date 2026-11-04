@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 import argparse
 from methylseqnet.dataset import MultiMethylDataset, CompositeDataset
-from methylseqnet.callbacks import ConditionalBestScoreReset, GPUMemoryLogger, CPUMemoryLogger, HaplotypedPredLogger, ValidationMetricsLogger, RepresentationVarianceExplainedByCpGLogger, SubmodulesGradientNormLogger
+from methylseqnet.callbacks import ConditionalBestScoreReset, GPUMemoryLogger, CPUMemoryLogger, HaplotypedPredLogger, ValidationMetricsLogger, RepresentationVarianceExplainedByCpGLogger, HaplotypeDifferentialMetricsLogger, SubmodulesGradientNormLogger
 from methylseqnet.model import ConditionedSeqNN
 from methylseqnet.datamodule import MethylSeqDataModule
 from collections import defaultdict
@@ -272,7 +272,7 @@ def create_callbacks(
         starting_from_best: if True, reset best score tracking in ConditionalBestScoreReset callback
         track_gradients_for_modules: list of module names for which to log gradient norms
     """
-    callbacks = [GPUMemoryLogger(),ValidationMetricsLogger(),RepresentationVarianceExplainedByCpGLogger(),CPUMemoryLogger()]
+    callbacks = [GPUMemoryLogger(),ValidationMetricsLogger(),RepresentationVarianceExplainedByCpGLogger(),HaplotypeDifferentialMetricsLogger(),CPUMemoryLogger()]
     if not no_checkpoints:
         suffix = f"-{stage_name}" if stage_name is not None else ""
         # Temporary checkpoint written every epoch

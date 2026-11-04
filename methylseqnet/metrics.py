@@ -311,6 +311,113 @@ class PearsonAcrossTasks(GenomicTensorMetric):
         return torch.tensor(self.weighted_r_sum / self.var_sum)
 
 
+class HaplotypeDifferential(GenomicTensorMetric):
+    """
+    How well the difference between the two haplotypes is predicted. Inputs have two variants (the two haplotypes)
+    of shape (2, channels, positions), or (batch, 2, channels, positions); the differential is haplotype 1 minus
+    haplotype 2, of the targets and of the predictions.
+
+    Positions that count are unmasked in both haplotypes, and active: the larger of the two targets is above
+    `min_counts`. compute() returns the Pearson correlation between the true and the predicted differential
+    across the active positions of each channel, averaged over the channels that have a defined correlation (NaN if
+    there is none), like PearsonAcrossPositions does for the tracks themselves.
+
+    Strong differentials are the active positions with an allelic imbalance of at least `imbalance_threshold`,
+    abs(target1 - target2) / (target1 + target2) (0.5 is one haplotype at least three times the other, 1 is only
+    one haplotype with signal). Among them, over all channels together:
+        strong_sign_accuracy: the fraction whose predicted differential has the sign of the true differential
+            (a predicted differential of exactly 0 is wrong); NaN if there are none.
+        num_strong_bins: how many there are.
+
+    Sufficient statistics accumulated per channel (shape: (channels,)): the number of active positions, the sums of
+    the true and predicted differentials, their squares and their product; plus the counts of strong positions and
+    of those with the right sign.
+    """
+    def __init__(self, min_counts=5, imbalance_threshold=0.5):
+        self.min_counts = min_counts
+        self.imbalance_threshold = imbalance_threshold
+        self.reset()
+
+    def reset(self):
+        self.n = None
+        self.sum_x = self.sum_y = self.sum_xx = self.sum_yy = self.sum_xy = None
+        self.strong_n = None
+        self.strong_correct = None
+
+    _STATS = ('n', 'sum_x', 'sum_y', 'sum_xx', 'sum_yy', 'sum_xy', 'strong_n', 'strong_correct')
+
+    def update(self, targets, predictions, mask=None):
+        targets, predictions, mask = self._reshape_inputs(targets, predictions, mask)
+        if targets.shape[0] != 2:
+            raise ValueError(f"HaplotypeDifferential needs two variants (the two haplotypes), got {targets.shape[0]}.")
+        t = targets.double()
+        p = predictions.double()
+        active = t.amax(dim=0) > self.min_counts                  # (channels, positions)
+        if mask is not None:
+            active = active & mask[0] & mask[1]
+        x = t[0] - t[1]                                           # true differential
+        y = p[0] - p[1]                                           # predicted differential
+        strong = active & (x.abs() >= self.imbalance_threshold * (t[0] + t[1]))
+        correct = strong & (torch.sign(y) == torch.sign(x))
+        zeros = torch.zeros_like(x)
+        new = {
+            'n': active.double().sum(dim=-1),
+            'sum_x': torch.where(active, x, zeros).sum(dim=-1),
+            'sum_y': torch.where(active, y, zeros).sum(dim=-1),
+            'sum_xx': torch.where(active, x * x, zeros).sum(dim=-1),
+            'sum_yy': torch.where(active, y * y, zeros).sum(dim=-1),
+            'sum_xy': torch.where(active, x * y, zeros).sum(dim=-1),
+            'strong_n': strong.double().sum(dim=-1),
+            'strong_correct': correct.double().sum(dim=-1),
+        }
+        self._add(new)
+
+    def _add(self, new):
+        for name in self._STATS:
+            current = getattr(self, name)
+            setattr(self, name, new[name].clone() if current is None else current + new[name].to(current.device))
+
+    def merge(self, other: "HaplotypeDifferential") -> None:
+        if other is None or other.n is None:
+            return
+        self._add({name: getattr(other, name) for name in self._STATS})
+
+    def cpu(self) -> "HaplotypeDifferential":
+        """Move the statistics to the CPU (for example before sending them to other processes); returns self."""
+        for name in self._STATS:
+            value = getattr(self, name)
+            if value is not None:
+                setattr(self, name, value.cpu())
+        return self
+
+    def compute(self):
+        """Mean over the channels of the Pearson correlation between true and predicted differential."""
+        if self.n is None:
+            return torch.tensor(float('nan'))
+        valid = self.n > 1
+        n = self.n[valid]
+        mean_x = self.sum_x[valid] / n
+        mean_y = self.sum_y[valid] / n
+        var_x = self.sum_xx[valid] / n - mean_x ** 2
+        var_y = self.sum_yy[valid] / n - mean_y ** 2
+        cov = self.sum_xy[valid] / n - mean_x * mean_y
+        defined = (var_x > 1e-12 * (1 + mean_x ** 2)) & (var_y > 1e-12 * (1 + mean_y ** 2))
+        if not defined.any():
+            return torch.tensor(float('nan'))
+        r = cov[defined] / torch.sqrt(var_x[defined] * var_y[defined])
+        return r.mean().float()
+
+    @property
+    def num_strong_bins(self) -> int:
+        return 0 if self.strong_n is None else int(self.strong_n.sum().item())
+
+    @property
+    def strong_sign_accuracy(self) -> float:
+        if self.num_strong_bins == 0:
+            return float('nan')
+        return (self.strong_correct.sum() / self.strong_n.sum()).item()
+
+
 class FeatureVarianceExplained:
     """
     How much of the variance of a set of features one variable explains, accumulated from running sums so that the
