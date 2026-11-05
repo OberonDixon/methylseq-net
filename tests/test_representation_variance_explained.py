@@ -224,10 +224,10 @@ def test_callback_logs_variance_explained_at_the_active_sites_of_all_atlas_batch
     batches = [make_batch('atlas', CHANNELS, 40, seed, crop_bins=crop_bins, masked_probability=0.3) for seed in range(4)]
     run_epoch(RepresentationVarianceExplainedByCpGLogger(), module, batches)
     cond, uncond, n = expected_values(module, batches)
-    assert module.logged['val/cond_rep_variance_explained_by_cpg'] == pytest.approx(cond, rel=1e-5)
-    assert module.logged['val/uncond_rep_variance_explained_by_cpg'] == pytest.approx(uncond, rel=1e-5)
-    assert module.logged['val/rep_variance_explained_by_cpg_ratio'] == pytest.approx(cond / uncond, rel=1e-5)
-    assert module.logged['val/cpg_active_bins'] == n
+    assert module.logged['rep/cond_rep_variance_explained_by_cpg'] == pytest.approx(cond, rel=1e-5)
+    assert module.logged['rep/uncond_rep_variance_explained_by_cpg'] == pytest.approx(uncond, rel=1e-5)
+    assert module.logged['rep/rep_variance_explained_by_cpg_ratio'] == pytest.approx(cond / uncond, rel=1e-5)
+    assert module.logged['rep/cpg_active_bins'] == n
     assert 0 < cond < 1 and 0 < uncond < 1 and n > 50
 
 
@@ -236,7 +236,7 @@ def test_masked_bins_are_not_active_sites():
     batches = [make_batch('atlas', CHANNELS, 40, seed, masked_probability=0.5) for seed in range(3)]
     run_epoch(RepresentationVarianceExplainedByCpGLogger(), module, batches)
     unmasked_n = sum(int((batch['target'][:, 0, 1:].amax(dim=1) > 15).sum()) for batch, _, _ in batches)
-    assert module.logged['val/cpg_active_bins'] < unmasked_n
+    assert module.logged['rep/cpg_active_bins'] < unmasked_n
 
 
 def test_batches_of_datasets_without_the_active_data_type_take_no_part():
@@ -245,8 +245,8 @@ def test_batches_of_datasets_without_the_active_data_type_take_no_part():
     cells = [make_batch('cells', 2, 40, seed + 10) for seed in range(3)]
     run_epoch(RepresentationVarianceExplainedByCpGLogger(), module, atlas[:1] + cells + atlas[1:])
     cond, uncond, n = expected_values(module, atlas)
-    assert module.logged['val/cond_rep_variance_explained_by_cpg'] == pytest.approx(cond, rel=1e-5)
-    assert module.logged['val/cpg_active_bins'] == n
+    assert module.logged['rep/cond_rep_variance_explained_by_cpg'] == pytest.approx(cond, rel=1e-5)
+    assert module.logged['rep/cpg_active_bins'] == n
 
 
 @pytest.mark.parametrize('missing', ['conditional', 'unconditional'])
@@ -256,24 +256,24 @@ def test_a_representation_the_model_does_not_have_is_nan(missing):
     run_epoch(RepresentationVarianceExplainedByCpGLogger(), module, batches)
     cond, uncond, n = expected_values(module, batches)
     present, absent = ('uncond', 'cond') if missing == 'conditional' else ('cond', 'uncond')
-    assert np.isnan(module.logged[f'val/{absent}_rep_variance_explained_by_cpg'])
-    assert module.logged[f'val/{present}_rep_variance_explained_by_cpg'] == pytest.approx(uncond if present == 'uncond' else cond, rel=1e-5)
-    assert np.isnan(module.logged['val/rep_variance_explained_by_cpg_ratio'])
-    assert module.logged['val/cpg_active_bins'] == n
+    assert np.isnan(module.logged[f'rep/{absent}_rep_variance_explained_by_cpg'])
+    assert module.logged[f'rep/{present}_rep_variance_explained_by_cpg'] == pytest.approx(uncond if present == 'uncond' else cond, rel=1e-5)
+    assert np.isnan(module.logged['rep/rep_variance_explained_by_cpg_ratio'])
+    assert module.logged['rep/cpg_active_bins'] == n
 
 
 def test_a_model_without_either_representation_logs_nan_and_no_bins():
     module = StubModule(conditional=False, unconditional=False)
     run_epoch(RepresentationVarianceExplainedByCpGLogger(), module, [make_batch('atlas', CHANNELS, 40, 0)])
-    assert all(np.isnan(module.logged[k]) for k in ('val/cond_rep_variance_explained_by_cpg', 'val/uncond_rep_variance_explained_by_cpg', 'val/rep_variance_explained_by_cpg_ratio'))
-    assert module.logged['val/cpg_active_bins'] == 0
+    assert all(np.isnan(module.logged[k]) for k in ('rep/cond_rep_variance_explained_by_cpg', 'rep/uncond_rep_variance_explained_by_cpg', 'rep/rep_variance_explained_by_cpg_ratio'))
+    assert module.logged['rep/cpg_active_bins'] == 0
 
 
 def test_no_active_sites_logs_nan():
     module = StubModule()
     run_epoch(RepresentationVarianceExplainedByCpGLogger(), module, [make_batch('atlas', CHANNELS, 40, 0, active_probability=0.0)])
-    assert np.isnan(module.logged['val/cond_rep_variance_explained_by_cpg'])
-    assert module.logged['val/cpg_active_bins'] == 0
+    assert np.isnan(module.logged['rep/cond_rep_variance_explained_by_cpg'])
+    assert module.logged['rep/cpg_active_bins'] == 0
     run_epoch(RepresentationVarianceExplainedByCpGLogger(), StubModule(), [make_batch('cells', 2, 40, 0)])   # no dataset with ATAC at all
 
 
@@ -285,8 +285,8 @@ def test_a_representation_with_the_wrong_number_of_bins_is_nan_with_one_warning(
     with pytest.warns(UserWarning, match='conditional representation has 36 bins') as record:
         run_epoch(callback, module, batches)
     assert len([w for w in record if 'conditional representation' in str(w.message)]) == 1
-    assert np.isnan(module.logged['val/cond_rep_variance_explained_by_cpg'])
-    assert not np.isnan(module.logged['val/uncond_rep_variance_explained_by_cpg'])
+    assert np.isnan(module.logged['rep/cond_rep_variance_explained_by_cpg'])
+    assert not np.isnan(module.logged['rep/uncond_rep_variance_explained_by_cpg'])
 
 
 def test_epochs_are_independent_and_hooks_are_removed():
@@ -298,8 +298,8 @@ def test_epochs_are_independent_and_hooks_are_removed():
     assert len(module.capture_conditional_seq_rep._forward_hooks) == 0
     run_epoch(callback, module, second)
     cond, _, n = expected_values(module, second)
-    assert module.logged['val/cond_rep_variance_explained_by_cpg'] == pytest.approx(cond, rel=1e-5)
-    assert module.logged['val/cpg_active_bins'] == n
+    assert module.logged['rep/cond_rep_variance_explained_by_cpg'] == pytest.approx(cond, rel=1e-5)
+    assert module.logged['rep/cpg_active_bins'] == n
     # forward passes outside of validation add nothing
     module.forward_reps(torch.zeros(2, FEATURES, 40), torch.zeros(2, FEATURES, 40))
     assert len(callback._captured['cond']) == 0

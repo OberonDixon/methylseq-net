@@ -203,10 +203,10 @@ class RepresentationVarianceExplainedByCpGLogger(Callback):
     density is that of the model's input sequence in bins of the model's total_stride.
 
     Logged at the end of each validation epoch (NaN where a value does not exist):
-        val/cond_rep_variance_explained_by_cpg: for the conditional representation.
-        val/uncond_rep_variance_explained_by_cpg: for the unconditional representation.
-        val/rep_variance_explained_by_cpg_ratio: the conditional value divided by the unconditional one.
-        val/cpg_active_bins: the number of active-site bins the values are computed from.
+        rep/cond_rep_variance_explained_by_cpg: for the conditional representation.
+        rep/uncond_rep_variance_explained_by_cpg: for the unconditional representation.
+        rep/rep_variance_explained_by_cpg_ratio: the conditional value divided by the unconditional one.
+        rep/cpg_active_bins: the number of active-site bins the values are computed from.
     A representation is NaN if the model has no layers for it (the representation would just be the sequence
     embedding), if its length does not match the labels' bins, or if no active site was seen.
     """
@@ -292,10 +292,10 @@ class RepresentationVarianceExplainedByCpGLogger(Callback):
                 active_bins = max(active_bins, pooled.n)
         cond, uncond = values['cond'], values['uncond']
         ratio = cond / uncond if uncond == uncond and uncond != 0 else float('nan')  # NaN if either is NaN or uncond is 0
-        pl_module.log("val/cond_rep_variance_explained_by_cpg", cond, sync_dist=False)
-        pl_module.log("val/uncond_rep_variance_explained_by_cpg", uncond, sync_dist=False)
-        pl_module.log("val/rep_variance_explained_by_cpg_ratio", ratio, sync_dist=False)
-        pl_module.log("val/cpg_active_bins", float(active_bins), sync_dist=False)
+        pl_module.log("rep/cond_rep_variance_explained_by_cpg", cond, sync_dist=False)
+        pl_module.log("rep/uncond_rep_variance_explained_by_cpg", uncond, sync_dist=False)
+        pl_module.log("rep/rep_variance_explained_by_cpg_ratio", ratio, sync_dist=False)
+        pl_module.log("rep/cpg_active_bins", float(active_bins), sync_dist=False)
 
 
 
