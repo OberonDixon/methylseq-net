@@ -88,6 +88,15 @@ class ConditionedSeqNN(L.LightningModule):
 
         # Optimization config
         optimizer_class: Type[torch.optim.Optimizer] = optim.Adam,
+        # Optional learning rate schedule, in optimizer steps (not epochs). The optimizer's lr is the
+        # peak. Linear warmup over lr_warmup_steps, then cosine decay to lr_final_fraction * peak at
+        # lr_schedule_total_steps, constant after that. None disables the schedule (constant lr).
+        # A step is one optimizer step of `samples_per_step` samples, independent of GPU count.
+        # The schedule is created afresh for each Trainer.fit call, so with several training stages
+        # it restarts at each stage.
+        lr_schedule_total_steps: int | None = None,
+        lr_warmup_steps: int = 0,
+        lr_final_fraction: float = 0.0,
 
         conditioning_state_rep_loss_weight: float = 0.0,
         seq_reps_orthogonality_loss_weight: float = 0.0,
@@ -187,6 +196,11 @@ class ConditionedSeqNN(L.LightningModule):
         self.seq_reps_orthogonality_criterion = seq_reps_orthogonality_criterion()
         self.seq_reps_to_conditioning_state_criterion = seq_reps_to_conditioning_state_criterion()
         self.optimizer_class = optimizer_class
+        if lr_schedule_total_steps is not None and not 0 <= lr_warmup_steps < lr_schedule_total_steps:
+            raise ValueError("lr_warmup_steps must be >= 0 and less than lr_schedule_total_steps.")
+        self.lr_schedule_total_steps = lr_schedule_total_steps
+        self.lr_warmup_steps = lr_warmup_steps
+        self.lr_final_fraction = lr_final_fraction
         self.start_epoch = 0
 
         self.supplemental_predict_outputs = supplemental_predict_outputs
@@ -377,9 +391,20 @@ class ConditionedSeqNN(L.LightningModule):
         
         if not param_groups:
             raise ValueError("No trainable parameters found. Ensure at least one module has trainable parameters.")
-        else:
-            return [self.optimizer_class(param_groups)]
-    
+        optimizer = self.optimizer_class(param_groups)
+        if self.lr_schedule_total_steps is None:
+            return [optimizer]
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, self._lr_multiplier)
+        return [optimizer], [{"scheduler": scheduler, "interval": "step", "frequency": 1}]
+
+    def _lr_multiplier(self, step: int) -> float:
+        """Multiplier on the peak learning rate after `step` optimizer steps: linear warmup, then cosine decay."""
+        warmup, total, final = self.lr_warmup_steps, self.lr_schedule_total_steps, self.lr_final_fraction
+        if step < warmup:
+            return (step + 1) / warmup
+        progress = min(1.0, (step - warmup) / (total - warmup))
+        return final + (1.0 - final) * 0.5 * (1.0 + math.cos(math.pi * progress))
+
     def get_layer(self, layer_name):
         for name, layer in self.named_modules():
             if name == layer_name:
