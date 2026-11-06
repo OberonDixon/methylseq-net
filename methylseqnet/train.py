@@ -158,7 +158,10 @@ def main(
             save_dir=model_dir,
             name=f"{Path(config).stem}_{unique_identifier}",
             version=effective_wandb_id,
-            resume="allow" if wandb_run_id else None,
+            # A requeued job reuses this run id. Without resume, W&B restarts its step
+            # counter at 0, so logs after the requeue can go missing or get merged into
+            # earlier rows (bogus points). resume="allow" continues the existing run.
+            resume="allow",
         )
     else:
         logger = None
