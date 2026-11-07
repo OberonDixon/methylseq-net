@@ -51,8 +51,7 @@ class MultimethylMultitaskIOHandler:
                          sample or condition) whose methylation the track is conditioned on, at the specificity
                          that the track's labels actually represent. A label only; not used by the model.
         data_type        e.g. 'ATAC-seq', 'CAGE-seq', 'Fiber-seq', 'RNA-seq'
-        genome, methylation_files, label_files    source information, as file names or match substrings without
-                         directories (see each subclass)
+        genome, methylation_files, label_files    source information, as file names without directories
     """
     def __init__(self, num_tracks=1, label_bin_size=128, **kwargs):
         self.num_tracks = num_tracks
@@ -1338,35 +1337,44 @@ class BamCovLabelHandler(LabelHandler):
 @gin.configurable
 class MultiMethylAtacCageAtlases(MultimethylMultitaskIOHandler):
     """
-    Builds ATAC-seq and CAGE-seq label tracks for methylation atlas cell types, matched across atlases by the
-    match_file, a tab-separated table with one row per methylation atlas cell type (one conditioning state each).
-    Columns are read by position, except State_Name, which is looked up by its header name:
-        0   Methylation_Atlas    substring(s) identifying the methylation file(s), comma-separated
-        1   ATAC_Atlas           substring(s) identifying the ATAC file(s), comma-separated
-        3,4 ATAC_scale/ATAC_clip, 6 CAGE_Atlas_Library, 8,9 CAGE_scale/CAGE_clip
-        State_Name               required, unique, human-readable full name of the conditioning state (e.g.
-                                 'Pancreatic alpha cell'). It is recorded in the 'state_name' column of the
-                                 io_mappings for every task of the row. It should be specific enough to describe
-                                 the methylation input and, where they differ, no more specific than the matched
-                                 ATAC/CAGE labels actually are. It is a label only: the integer 'cell_type'
-                                 io_mappings column (the conditioning state index) is what determines how the
-                                 data is arranged. The ATAC/CAGE match quality columns are not used here.
-    The 'label_files' io_mappings entry holds the match-file substrings when merge_labels is True, and the stem of
-    each matched file otherwise. Neither includes a directory.
+    Builds ATAC-seq and CAGE-seq label tracks for methylation atlas cell types, with the input and label files of
+    each conditioning state listed explicitly in match_file, a tab-separated table with a header row and one row
+    per conditioning state. Columns are looked up by header name, in any order, and extra columns (e.g. notes) are
+    ignored. Blank lines and lines starting with '#' are skipped. The columns are:
+        state_name       required, unique, human-readable full name of the conditioning state (e.g.
+                         'Pancreatic alpha cell'). It is recorded in the 'state_name' column of the io_mappings
+                         for every task of the row. It should be specific enough to describe the methylation input
+                         and, where they differ, no more specific than the matched ATAC/CAGE labels actually are.
+                         It is a label only: the integer 'cell_type' io_mappings column (the conditioning state
+                         index, the order of the rows) is what determines how the data is arranged.
+        methylation_files  required; one or more CpG methylation bigwigs, separated by ';'. Several files are
+                         averaged into the one conditioning state.
+        atac_files       ATAC-seq bigwigs, separated by ';'; empty or 'None' for no ATAC task.
+        atac_scale, atac_clip   required if atac_files is given; the scale and clip of the ATAC labels.
+        cage_files       CAGE-seq bed.gz files, separated by ';'; empty or 'None' for no CAGE task.
+        cage_scale, cage_clip   required if cage_files is given; the scale and clip of the CAGE labels.
+    Each row needs at least one ATAC or CAGE file. File names are separated by ';' rather than ',' because
+    names can contain commas. A file name is resolved against the methylation_directory, atac_directory or
+    cage_directory of its column if one is given, and an absolute path is used as it is whatever the directory, so
+    the directories are optional shortcuts rather than constraints. Every file must exist.
+
+    With merge_labels=True (default) the files of a modality in a row are combined into a single task; otherwise
+    each file is its own task. The 'methylation_files' and 'label_files' io_mappings entries hold the names of the
+    files (without directories) of the task.
 
     TODO: consider an option to preserve a fixed task structure rather than rebuilding each time
     """
+    TSV_REQUIRED_COLUMNS = ['state_name','methylation_files','atac_files','atac_scale','atac_clip','cage_files','cage_scale','cage_clip']
+
     def __init__(
             self,
             ref_genome,
-            methylation_directory,
-            atac_directory,
-            cage_directory,
-            match_file,       
+            match_file,
             label_bin_size,
             label_num_bins,
-            atac_clip: float=32,
-            cage_clip: float=384,
+            methylation_directory=None,
+            atac_directory=None,
+            cage_directory=None,
             merge_labels: bool=True,
             max_chunks_in_mem: int=100,
             normalize_label_gc: bool=False,
@@ -1383,184 +1391,132 @@ class MultiMethylAtacCageAtlases(MultimethylMultitaskIOHandler):
 
         self.labels_specifier_list = [
             # List of dicts defined as follows:
-            #  'index':integer index for label in labels array
-            #  'input_handler':InputHandler instance
-            #  'label_handler':LabelHandler instance
+            #  'celltype_index':integer index of the conditioning state
+            #  'indices':channel indices of the label tracks of the conditioning state
+            #  'sequence_handler':SequenceHandler instance
+            #  'cpg_handler':CpGHandler instance
+            #  'label_handlers':LabelHandler instances, one per channel in 'indices'
         ]
-
-        methylation_files = [f for f in os.listdir(methylation_directory) if f.endswith('.hg38.bigwig')]
-        atac_files = [f for f in os.listdir(atac_directory) if f.endswith('.bw') and 'Fetal' not in f]
-        cage_files = [f for f in os.listdir(cage_directory) if f.endswith('.sorted.bed.gz')]
-        
-        celltype_index = 0
+        self.io_mappings_list = []
         label_channel_index = 0
 
-        self.io_mappings_list = []
+        states = self._parse_match_file(match_file, methylation_directory, atac_directory, cage_directory)
+        self.state_names = [state['state_name'] for state in states]
+        for celltype_index,state in enumerate(tqdm(states,desc='Setting up input and label files')):
+            sequence_handler = SingleFastaHandler(ref_genome=ref_genome)
+            cpg_handler = MultiBigWigCpGHandler(
+                bigwig_files = state['methylation_files'],
+                binarize = binarize_cpg,
+                threshold = threshold_cpg,
+            )
+            label_channel_indices = []
+            label_handlers = []
+            for data_type,handler_cls,files_argument,files_key in (
+                ('ATAC-seq',MultiBigWigLabelHandler,'bigwig_files','atac'),
+                ('CAGE-seq',MultiBedGzLabelHandler,'bedgz_files','cage'),
+            ):
+                files = state[f'{files_key}_files']
+                # one task combining all the files of the modality, or one task per file
+                task_files_list = [files] if self.merge_labels and files else [[file] for file in files]
+                for task_files in task_files_list:
+                    label_handlers.append(handler_cls(**{
+                        files_argument: task_files,
+                        'label_bin_size': label_bin_size,
+                        'normalize_gc': normalize_label_gc,
+                        'binarize': binarize_labels,
+                        'threshold': threshold_labels,
+                        'scale': state[f'{files_key}_scale'],
+                        'clip': state[f'{files_key}_clip'],
+                    }))
+                    label_channel_indices.append(label_channel_index)
+                    self.io_mappings_list.append({
+                        'channel':label_channel_index,
+                        'cell_type':celltype_index,
+                        'state_name':state['state_name'],
+                        'data_type':data_type,
+                        'genome':sequence_handler.ref_genome,
+                        'methylation_files':tuple(file.name for file in state['methylation_files']),
+                        'label_files':tuple(file.name for file in task_files),
+                    })
+                    label_channel_index+=1
+            self.labels_specifier_list.append(
+                {
+                    'celltype_index':celltype_index,
+                    'indices':label_channel_indices,
+                    'sequence_handler':sequence_handler,
+                    'cpg_handler':cpg_handler,
+                    'label_handlers':label_handlers,
+                }
+            )
+        self.num_tracks = label_channel_index
+        self.cell_types = len(states)
 
+    @classmethod
+    def _parse_match_file(cls, match_file, methylation_directory=None, atac_directory=None, cage_directory=None):
+        """Parse and validate the match file into a list of dicts (one per conditioning state) of resolved Paths."""
         with open(match_file) as f:
-            lines = f.readlines()
-            header = [column.strip() for column in lines[0].split('\t')]
-            if 'State_Name' not in header:
-                raise ValueError(f"{match_file} has no State_Name column; found columns {header}.")
-            state_name_column = header.index('State_Name')
-            state_names_seen = set()
-            for index,line in tqdm(enumerate(lines),desc='Identifying and setting scaling for input files',total=len(lines)):
-                if index>0: #first line is the headers
-                    fields = line.split('\t')
-                    state_name = fields[state_name_column].strip().strip('"\'') if len(fields)>state_name_column else ''
-                    if state_name=='':
-                        raise ValueError(f"{match_file}: State_Name is required, but is empty in: {line.strip()}")
-                    if state_name in state_names_seen:
-                        raise ValueError(f"{match_file}: duplicate State_Name '{state_name}'.")
-                    state_names_seen.add(state_name)
-                    methylation_names = fields[0].strip('"\'').split(',')
-                    atac_names = fields[1].strip('"\'').split(',')
-                    try:
-                        atac_scale = float(fields[3])
-                        atac_clip = float(fields[4])
-                    except:
-                        atac_scale = 1
-                        atac_clip = 1024
-                    cage_names = fields[6].strip('"\'').split(',')
-                    try:
-                        cage_scale = float(fields[8])
-                        cage_clip = float(fields[9])
-                    except:
-                        cage_scale = 1
-                        cage_clip = 1024
-                    
-                    methylation_celltype_files = []
-                    atac_celltype_files = []
-                    cage_celltype_files = []
-                    
-                    for methylation_name in methylation_names:
-                        if methylation_name!='':
-                            methylation_celltype_files+=[(Path(methylation_directory) / f) for f in methylation_files if methylation_name in f]  
-                    
-                    for atac_name in atac_names:
-                        if atac_name!='':
-                            atac_name_20 = atac_name.replace(' ','%20')
-                            atac_celltype_files += [(Path(atac_directory) / f) for f in atac_files if atac_name_20 in f]
-
-                    for cage_name in cage_names:
-                        if cage_name!='':
-                            cage_celltype_files += [(Path(cage_directory) / f) for f in cage_files if cage_name in f]
-                        
-                    if len(methylation_celltype_files)>0 and (len(atac_celltype_files)>0 or len(cage_celltype_files)>0):
-                        # We have a cell type match; add to the label specifier list
-                        sequence_handler = SingleFastaHandler(
-                            ref_genome=ref_genome,
-                        )
-                        cpg_handler = MultiBigWigCpGHandler(
-                            bigwig_files = methylation_celltype_files,
-                            binarize = binarize_cpg,
-                            threshold = threshold_cpg,
-                        )
-                        label_channel_indices = []
-                        label_handlers = []
-                        if self.merge_labels:
-                            if len(atac_celltype_files)>0:
-                                label_handlers.append(MultiBigWigLabelHandler(
-                                    bigwig_files = atac_celltype_files,
-                                    label_bin_size=label_bin_size,
-                                    normalize_gc=normalize_label_gc,
-                                    binarize=binarize_labels,
-                                    threshold=threshold_labels,
-                                    scale=atac_scale,
-                                    clip=atac_clip,
-                                    )
-                                )
-                                label_channel_indices.append(label_channel_index)
-                                self.io_mappings_list.append({
-                                    'channel':label_channel_index,
-                                    'cell_type':celltype_index,
-                                    'state_name':state_name,
-                                    'data_type':'ATAC-seq',
-                                    'genome':sequence_handler.ref_genome,
-                                    'methylation_files':methylation_names,
-                                    'label_files':atac_names,
-                                })
-                                label_channel_index+=1
-                            if len(cage_celltype_files)>0:
-                                label_handlers.append(MultiBedGzLabelHandler(
-                                    bedgz_files = cage_celltype_files,
-                                    label_bin_size = label_bin_size,
-                                    normalize_gc=normalize_label_gc,
-                                    binarize=binarize_labels,
-                                    threshold=threshold_labels,
-                                    scale=cage_scale,
-                                    clip=cage_clip,
-                                    )
-                                )
-                                label_channel_indices.append(label_channel_index)
-                                self.io_mappings_list.append({
-                                    'channel':label_channel_index,
-                                    'cell_type':celltype_index,
-                                    'state_name':state_name,
-                                    'data_type':'CAGE-seq',
-                                    'genome':sequence_handler.ref_genome,
-                                    'methylation_files':methylation_names,
-                                    'label_files':cage_names,
-                                })
-                                label_channel_index+=1
-                        else:
-                            for atac_celltype_file in atac_celltype_files:
-                                label_handlers.append(MultiBigWigLabelHandler(
-                                    bigwig_files = [atac_celltype_file],
-                                    label_bin_size=label_bin_size,
-                                    normalize_gc=normalize_label_gc,
-                                    binarize=binarize_labels,
-                                    threshold=threshold_labels,
-                                    scale=atac_scale,
-                                    clip=atac_clip,
-                                    )
-                                )
-                                label_channel_indices.append(label_channel_index)
-                                self.io_mappings_list.append({
-                                    'channel':label_channel_index,
-                                    'cell_type':celltype_index,
-                                    'state_name':state_name,
-                                    'data_type':'ATAC-seq',
-                                    'genome':sequence_handler.ref_genome,
-                                    'methylation_files':methylation_names,
-                                    'label_files':Path(atac_celltype_file).stem,
-                                })
-                                label_channel_index+=1       
-                            for cage_celltype_file in cage_celltype_files:
-                                label_handlers.append(MultiBedGzLabelHandler(
-                                    bedgz_files = [cage_celltype_file],
-                                    label_bin_size = label_bin_size,
-                                    normalize_gc=normalize_label_gc,
-                                    binarize=binarize_labels,
-                                    threshold=threshold_labels,
-                                    scale=cage_scale,
-                                    clip=cage_clip,
-                                    )
-                                )
-                                label_channel_indices.append(label_channel_index)
-                                self.io_mappings_list.append({
-                                    'channel':label_channel_index,
-                                    'cell_type':celltype_index,
-                                    'state_name':state_name,
-                                    'data_type':'CAGE-seq',
-                                    'genome':sequence_handler.ref_genome,
-                                    'methylation_files':methylation_names,
-                                    'label_files':Path(cage_celltype_file).stem,
-                                })                                
-                                label_channel_index+=1
-                                
-                        self.labels_specifier_list.append(
-                            {
-                                'celltype_index':celltype_index,
-                                'indices':label_channel_indices,
-                                'sequence_handler':sequence_handler,
-                                'cpg_handler':cpg_handler,
-                                'label_handlers':label_handlers,
-                            }
-                        ) 
-                        celltype_index += 1 
-        self.num_tracks = label_channel_index    
-        self.cell_types = celltype_index
+            lines = [line.rstrip('\n') for line in f if line.strip() and not line.startswith('#')]
+        if not lines:
+            raise ValueError(f"{match_file} is empty.")
+        header = [column.strip() for column in lines[0].split('\t')]
+        missing_columns = [column for column in cls.TSV_REQUIRED_COLUMNS if column not in header]
+        if missing_columns:
+            raise ValueError(f"{match_file} is missing columns {missing_columns}; found {header}.")
+        directories = {
+            'methylation_files':methylation_directory,
+            'atac_files':atac_directory,
+            'cage_files':cage_directory,
+        }
+        def resolve_files(value, column, state_name):
+            value = value.strip()
+            if value in ('','None'):
+                return []
+            paths = []
+            for name in value.split(';'):
+                name = name.strip()
+                if directories[column] is None:
+                    if not Path(name).is_absolute():
+                        raise ValueError(f"{match_file}, {state_name}: '{name}' in {column} is not an absolute path and no directory is configured for it.")
+                    path = Path(name)
+                else:
+                    path = Path(directories[column]) / name # an absolute name replaces the directory when joined
+                if not path.is_file():
+                    raise OSError(f"{match_file}, {state_name}: {path} ({column}) does not exist.")
+                paths.append(path)
+            return paths
+        states = []
+        for line in lines[1:]:
+            fields = line.split('\t')
+            if len(fields) < len(header):
+                fields += ['']*(len(header)-len(fields)) # trailing empty cells
+            row = dict(zip(header, fields))
+            state_name = row['state_name'].strip()
+            if state_name in ('','None'):
+                raise ValueError(f"{match_file}: state_name is required, but is empty in: {line}")
+            state = {'state_name':state_name}
+            for column in directories:
+                state[column] = resolve_files(row[column], column, state_name)
+            if not state['methylation_files']:
+                raise ValueError(f"{match_file}, {state_name}: methylation_files is required.")
+            if not state['atac_files'] and not state['cage_files']:
+                raise ValueError(f"{match_file}, {state_name}: at least one of atac_files and cage_files is required.")
+            for modality in ('atac','cage'):
+                for parameter in ('scale','clip'):
+                    column = f'{modality}_{parameter}'
+                    if state[f'{modality}_files']:
+                        try:
+                            state[column] = float(row[column])
+                        except ValueError:
+                            raise ValueError(f"{match_file}, {state_name}: {column} must be a number when {modality}_files is given, got '{row[column]}'.") from None
+                    else:
+                        state[column] = None
+            states.append(state)
+        if not states:
+            raise ValueError(f"{match_file} contains no conditioning states.")
+        names = [state['state_name'] for state in states]
+        if len(set(names)) != len(names):
+            raise ValueError(f"{match_file} has duplicate state_name values: {sorted(name for name in set(names) if names.count(name)>1)}.")
+        return states
 
     def process_batch(
         self,
