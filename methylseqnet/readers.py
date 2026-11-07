@@ -75,6 +75,10 @@ def load_track(
     bin_size: int = 1,
     **kwargs,
 ) -> np.ndarray:
+    if isinstance(file_path, dict):
+        if set(file_path) == {"methyl", "cover"}:
+            return _load_bisulfite_track(file_path["methyl"], file_path["cover"], contig, start, end, negative_to_value, nan_to_zero, bin_size, sequence=kwargs.get("sequence"))
+        raise NotImplementedError(f"A dict file_path must have exactly the keys 'methyl' and 'cover' (per-strand bisulfite bigwigs), got {sorted(file_path)}.")
     if (isinstance(file_path, str) or isinstance(file_path, Path)):
         if (Path(file_path).suffix in [".bw",".bigwig"] or file_type == "bigwig"):
             return _load_bigwig_track(file_path, contig, start, end, negative_to_value, nan_to_zero, bin_size)
@@ -180,6 +184,63 @@ def _load_bigwig_track(
         return track.reshape(-1, bin_size).mean(axis=1)
     else:
         return track
+
+def _load_bisulfite_track(
+    methyl_path: str | Path,
+    cover_path: str | Path,
+    contig: str,
+    start: int | None,
+    end: int | None,
+    negative_to_value: float | None,
+    nan_to_zero: bool,
+    bin_size: int,
+    sequence: str | None = None,
+) -> np.ndarray:
+    """
+    Strand-merged CpG methylation fraction (0-1, NaN where there is no coverage) from a pair of per-strand
+    bisulfite bigwigs, e.g. the ChIP-Atlas bs/{methyl,cover} files, given the DNA sequence of the region.
+
+    The pair has one 1 bp entry per covered strand of a CpG: the C (+ strand) and the G (- strand). 'cover' is the
+    read coverage and 'methyl' the methylated fraction of it, with 0% methylation absent from 'methyl' (a
+    position in 'cover' but not in 'methyl' is unmethylated). The two strands of each CpG in the sequence are
+    merged by summing methylated reads and coverage, and the merged fraction is placed on both of its bases, as
+    in strand-merged files. A CpG covered on one strand only gets that strand's fraction on both bases too, so
+    every covered CpG is complete. Covered positions that are not on a CpG of the sequence are dropped, with a
+    warning if there are many, since that points to a different genome than the one the files are aligned to.
+    A CpG cut by the edge of the region is not completed.
+
+    sequence : DNA string of exactly the region (start to end, N where it is off the contig).
+    """
+    if bin_size != 1:
+        raise NotImplementedError("Bisulfite pair loading supports bin_size=1 only.")
+    if sequence is None:
+        raise ValueError("Per-strand bisulfite pairs need the DNA sequence of the region (sequence=...) to find their CpGs.")
+    cover = _load_bigwig_track(cover_path, contig, start, end, None, False, 1)
+    if len(sequence) != len(cover):
+        raise ValueError(f"The sequence has length {len(sequence)} but the region {contig}:{start}-{end} has {len(cover)} bases.")
+    fraction = _load_bigwig_track(methyl_path, contig, start, end, None, False, 1)
+    covered = ~np.isnan(cover) & (cover > 0)
+    reads = np.where(covered, cover, 0.0)
+    methylated = np.where(covered, np.nan_to_num(fraction, nan=0.0) * reads, 0.0)  # in cover but not in methyl: 0%
+    bases = np.frombuffer(sequence.upper().encode("ascii"), dtype="S1")
+    c_of_cpg = np.flatnonzero((bases[:-1] == b"C") & (bases[1:] == b"G"))  # the C of each CpG; its G is the next base
+    total_reads = reads[c_of_cpg] + reads[c_of_cpg + 1]
+    total_methylated = methylated[c_of_cpg] + methylated[c_of_cpg + 1]
+    covered_cpgs = total_reads > 0
+    sites = c_of_cpg[covered_cpgs]
+    track = np.full(len(cover), np.nan)
+    track[sites] = track[sites + 1] = np.minimum(total_methylated[covered_cpgs] / total_reads[covered_cpgs], 1.0)
+    dropped = int(covered.sum() - covered[c_of_cpg].sum() - covered[c_of_cpg + 1].sum())
+    if dropped > 0.01 * covered.sum():
+        warnings.warn(
+            f"{dropped} of {int(covered.sum())} covered positions of {cover_path} in {contig}:{start}-{end} are not on a CpG of the "
+            f"sequence. Are the files aligned to the same genome as the sequence?", UserWarning, stacklevel=2,
+        )
+    if negative_to_value is not None:
+        track[track < 0] = negative_to_value
+    if nan_to_zero:
+        track[np.isnan(track)] = 0
+    return track
 
 def _load_bedcounts_track(
     file_path: str | Path,

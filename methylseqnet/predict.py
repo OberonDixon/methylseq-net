@@ -156,8 +156,8 @@ class Predictor:
         fasta_handler = SingleFastaHandler(
             ref_genome=sequence_path,
         )
-        cpg_ratio, cpg_valid = cpg_handler.load_cpg(source=chromosome,start=start,end=end)
         sequence = fasta_handler.load_sequences(source=chromosome,start=start,end=end)
+        cpg_ratio, cpg_valid = cpg_handler.load_cpg(source=chromosome,start=start,end=end,sequence=sequence)
         prediction_dict = self.predict_from_sequence(
             sequence = sequence,
             methylation = cpg_ratio,

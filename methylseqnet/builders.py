@@ -104,6 +104,9 @@ class CpGHandler:
         raise NotImplementedError("Subclass must implement this method")
     def load_cpg_batch(self,sample_list,**kwargs):
         raise NotImplementedError("Subclass must implement this method")
+    # Handlers that need the DNA sequence of the regions (e.g. to complete the CpGs of per-strand bisulfite data) take
+    # it as sequence (load_cpg) or sequence_list (load_cpg_batch); the others ignore it, so callers that have the
+    # sequences can always pass them.
     
 class LabelHandler:
     """
@@ -433,7 +436,7 @@ class MultiBigWigCpGHandler(CpGHandler):
         else:
             return (aggregated_fractions,aggregated_valid_cpgs)      
    
-    def load_cpg_batch(self,sample_list):
+    def load_cpg_batch(self,sample_list,**kwargs):
         bws = [pyBigWig.open(str(bigwig_file)) for bigwig_file in self.bigwig_files]
         cpgs = [self.load_cpg(**sample,bws=bws) for sample in sample_list]
         for bw in bws:
@@ -542,9 +545,13 @@ class MultiFileCpGHandler(CpGHandler):
         Parameters
         ----------
         cpg_files : list
-            List of file paths containing CpG methylation data.
+            List of file paths containing CpG methylation data. An entry can also be a dict {'methyl': path,
+            'cover': path} of per-strand bisulfite bigwigs, which are strand-merged on loading (see
+            readers._load_bisulfite_track).
         combine_operation : str, optional
-            Operation to combine data from multiple files. Default is 'mean'.
+            Operation to combine data from multiple files. Default is 'mean', the mean over all files with
+            the fraction of a file where it has no site counted as 0. 'valid_mean' is the mean over only
+            the files that have a site, so that a site covered in some files is not diluted by the others.
         binarize : bool, optional
             Whether to binarize the methylation data. Default is False.
         threshold : float, optional
@@ -556,9 +563,10 @@ class MultiFileCpGHandler(CpGHandler):
         """  
         if not isinstance(cpg_files,list):
             raise ValueError("cpg_files input is not a list.")
-        for cpg_file in cpg_files:   
-            if not os.path.isfile(cpg_file):
-                raise OSError(f"{cpg_file} does not exist.")
+        for cpg_file in cpg_files:
+            for path in (cpg_file.values() if isinstance(cpg_file, dict) else [cpg_file]):
+                if not os.path.isfile(path):
+                    raise OSError(f"{path} does not exist.")
         self.cpg_files = cpg_files
         self.combine_operation = combine_operation
         self.binarize = binarize
@@ -582,7 +590,8 @@ class MultiFileCpGHandler(CpGHandler):
         if np.any(cpg_ratio>1):
             raise ValueError(f"cpg_ratio values greater than 1 found, which is unexpected. Please check the input data and verify that cpg_values_rescale is set appropriately. Values: {cpg_ratio[cpg_ratio>1]}")
 
-    def load_cpg(self,source,start,end):
+    def load_cpg(self,source,start,end,sequence=None):
+        """sequence: the DNA sequence of the region, which is only used (and then required) for bisulfite pairs."""
         cpg_fractions_list = []
         valid_sites_list = []
         for cpg_file in self.cpg_files:
@@ -593,7 +602,8 @@ class MultiFileCpGHandler(CpGHandler):
                 end=end,
                 negative_to_value=0,
                 nan_to_zero=True,
-                file_type='bedmethyl' if Path(cpg_file).name.endswith(".bed.gz") else None,
+                file_type='bedmethyl' if not isinstance(cpg_file, dict) and Path(cpg_file).name.endswith(".bed.gz") else None,
+                **({'sequence':sequence} if isinstance(cpg_file, dict) else {}),
             )
             raw_values *= self.cpg_values_rescale
             self._check_cpg_ratio(raw_values)
@@ -611,14 +621,25 @@ class MultiFileCpGHandler(CpGHandler):
             aggregated_fractions = np.mean(stacked_values, axis=0)
             stacked_valids = np.stack(valid_sites_list, axis=0)
             aggregated_valids = np.mean(stacked_valids, axis=0)
+        elif self.combine_operation=='valid_mean':
+            stacked_values = np.stack(cpg_fractions_list, axis=0)
+            stacked_valids = np.stack(valid_sites_list, axis=0)
+            files_with_site = stacked_valids.sum(axis=0)
+            aggregated_fractions = np.divide(
+                (stacked_values * stacked_valids).sum(axis=0), files_with_site,
+                out=np.zeros(stacked_values.shape[1]), where=files_with_site > 0,
+            )
+            aggregated_valids = stacked_valids.mean(axis=0)
         else:
             raise NotImplementedError(f"No implementation for {self.combine_operation}.")
         if self.binarize:
             return aggregated_fractions>self.threshold,aggregated_valids
         else:
             return (aggregated_fractions,aggregated_valids)
-    def load_cpg_batch(self,sample_list):
-        cpgs = [self.load_cpg(**sample) for sample in sample_list]
+    def load_cpg_batch(self,sample_list,sequence_list=None):
+        if sequence_list is None:
+            sequence_list = [None]*len(sample_list)
+        cpgs = [self.load_cpg(**sample,sequence=sequence) for sample,sequence in zip(sample_list,sequence_list)]
         return tuple(map(list,zip(*cpgs)))
 
 @gin.register
@@ -661,7 +682,13 @@ class MultiBigWigLabelHandler(LabelHandler):
             scale=1,
             clip=1024,
             soft_clip=True,
+            total_counts_cache_dir: str | None = None,
             ):
+        """
+        total_counts_cache_dir: with normalize_counts_per, the directory in which the total counts of each bigwig, a scan of the
+        whole file, are cached (one small json per file, named by the file name, size and modification time), so that many
+        jobs, or reruns, do not each read all the bigwigs again. None (default) scans the files every time.
+        """
         if not isinstance(bigwig_files,list):
             raise ValueError("bigwig_files input is not a list.")
         self.bigwig_files = bigwig_files
@@ -679,6 +706,9 @@ class MultiBigWigLabelHandler(LabelHandler):
         if self.normalize_counts_per is not None:
             total_counts = 0
             for bigwig_file in bigwig_files:
+                if total_counts_cache_dir is not None:
+                    total_counts += self._cached_total_counts(bigwig_file, total_counts_cache_dir)
+                    continue
                 bw = pyBigWig.open(str(bigwig_file))
                 # Sum across all chromosomes
                 for chrom, length in bw.chroms().items():
@@ -693,6 +723,28 @@ class MultiBigWigLabelHandler(LabelHandler):
                 raise NotImplementedError(f"No implementation for {self.combine_operation}.")
         else:
             self.counts_normalization = 1
+
+    @staticmethod
+    def _cached_total_counts(bigwig_file, cache_dir):
+        """The total counts of a bigwig (its signal summed over all chromosomes), from a json cache in cache_dir or else scanned and cached."""
+        stat = os.stat(bigwig_file)
+        cache_file = os.path.join(cache_dir, f"{os.path.basename(bigwig_file)}.{stat.st_size}.{stat.st_mtime_ns}.total.json")
+        if os.path.exists(cache_file):
+            with open(cache_file) as f:
+                return json.load(f)['total_counts']
+        total_counts = 0
+        bw = pyBigWig.open(str(bigwig_file))
+        for chrom, length in bw.chroms().items():
+            stats = bw.stats(chrom, 0, length, type="sum", nBins=1,exact=True)
+            if stats[0] is not None:
+                total_counts += stats[0]
+        bw.close()
+        os.makedirs(cache_dir, exist_ok=True)
+        tmp_file = f"{cache_file}.{os.getpid()}.tmp"
+        with open(tmp_file, 'w') as f:
+            json.dump({'file': str(bigwig_file), 'total_counts': total_counts}, f)
+        os.replace(tmp_file, cache_file)
+        return total_counts
  
     def _read_values(self,source,start,end,bws):
         """Per-base values for each bigwig over [start,end), zero-padded off contig ends and nan -> 0."""
@@ -1348,7 +1400,10 @@ class MultiMethylAtacCageAtlases(MultimethylMultitaskIOHandler):
                          It is a label only: the integer 'cell_type' io_mappings column (the conditioning state
                          index, the order of the rows) is what determines how the data is arranged.
         methylation_files  required; one or more CpG methylation bigwigs, separated by ';'. Several files are
-                         averaged into the one conditioning state.
+                         averaged into the one conditioning state. Per-strand bisulfite data is given as pairs
+                         'methyl.bw|cover.bw' (a methylated-fraction and a coverage bigwig, see
+                         readers._load_bisulfite_track), which are strand-merged on loading, and replicate pairs
+                         are averaged over the replicates that cover a site. A row has either pairs or plain files.
         atac_files       ATAC-seq bigwigs, separated by ';'; empty or 'None' for no ATAC task.
         atac_scale, atac_clip   required if atac_files is given; the scale and clip of the ATAC labels.
         cage_files       CAGE-seq bed.gz files, separated by ';'; empty or 'None' for no CAGE task.
@@ -1404,10 +1459,21 @@ class MultiMethylAtacCageAtlases(MultimethylMultitaskIOHandler):
         self.state_names = [state['state_name'] for state in states]
         for celltype_index,state in enumerate(tqdm(states,desc='Setting up input and label files')):
             sequence_handler = SingleFastaHandler(ref_genome=ref_genome)
-            cpg_handler = MultiBigWigCpGHandler(
-                bigwig_files = state['methylation_files'],
-                binarize = binarize_cpg,
-                threshold = threshold_cpg,
+            if isinstance(state['methylation_files'][0], dict): # per-strand bisulfite pairs
+                cpg_handler = MultiFileCpGHandler(
+                    cpg_files = state['methylation_files'],
+                    combine_operation = 'valid_mean',
+                    binarize = binarize_cpg,
+                    threshold = threshold_cpg if threshold_cpg is not None else 0.5,
+                )
+            else:
+                cpg_handler = MultiBigWigCpGHandler(
+                    bigwig_files = state['methylation_files'],
+                    binarize = binarize_cpg,
+                    threshold = threshold_cpg,
+                )
+            methylation_names = tuple(
+                (entry['methyl'] if isinstance(entry, dict) else entry).name for entry in state['methylation_files']
             )
             label_channel_indices = []
             label_handlers = []
@@ -1435,7 +1501,7 @@ class MultiMethylAtacCageAtlases(MultimethylMultitaskIOHandler):
                         'state_name':state['state_name'],
                         'data_type':data_type,
                         'genome':sequence_handler.ref_genome,
-                        'methylation_files':tuple(file.name for file in state['methylation_files']),
+                        'methylation_files':methylation_names,
                         'label_files':tuple(file.name for file in task_files),
                     })
                     label_channel_index+=1
@@ -1467,22 +1533,30 @@ class MultiMethylAtacCageAtlases(MultimethylMultitaskIOHandler):
             'atac_files':atac_directory,
             'cage_files':cage_directory,
         }
+        def resolve_file(name, column, state_name):
+            name = name.strip()
+            if directories[column] is None:
+                if not Path(name).is_absolute():
+                    raise ValueError(f"{match_file}, {state_name}: '{name}' in {column} is not an absolute path and no directory is configured for it.")
+                path = Path(name)
+            else:
+                path = Path(directories[column]) / name # an absolute name replaces the directory when joined
+            if not path.is_file():
+                raise OSError(f"{match_file}, {state_name}: {path} ({column}) does not exist.")
+            return path
         def resolve_files(value, column, state_name):
             value = value.strip()
             if value in ('','None'):
                 return []
             paths = []
             for name in value.split(';'):
-                name = name.strip()
-                if directories[column] is None:
-                    if not Path(name).is_absolute():
-                        raise ValueError(f"{match_file}, {state_name}: '{name}' in {column} is not an absolute path and no directory is configured for it.")
-                    path = Path(name)
+                if '|' in name:
+                    parts = name.split('|')
+                    if column != 'methylation_files' or len(parts) != 2:
+                        raise ValueError(f"{match_file}, {state_name}: '{name}' in {column}: only methylation_files can have 'methyl.bw|cover.bw' pairs, with exactly one '|'.")
+                    paths.append({'methyl': resolve_file(parts[0], column, state_name), 'cover': resolve_file(parts[1], column, state_name)})
                 else:
-                    path = Path(directories[column]) / name # an absolute name replaces the directory when joined
-                if not path.is_file():
-                    raise OSError(f"{match_file}, {state_name}: {path} ({column}) does not exist.")
-                paths.append(path)
+                    paths.append(resolve_file(name, column, state_name))
             return paths
         states = []
         for line in lines[1:]:
@@ -1498,6 +1572,8 @@ class MultiMethylAtacCageAtlases(MultimethylMultitaskIOHandler):
                 state[column] = resolve_files(row[column], column, state_name)
             if not state['methylation_files']:
                 raise ValueError(f"{match_file}, {state_name}: methylation_files is required.")
+            if len({isinstance(entry, dict) for entry in state['methylation_files']}) > 1:
+                raise ValueError(f"{match_file}, {state_name}: methylation_files mixes 'methyl|cover' pairs and plain files; use one kind per row.")
             if not state['atac_files'] and not state['cage_files']:
                 raise ValueError(f"{match_file}, {state_name}: at least one of atac_files and cage_files is required.")
             for modality in ('atac','cage'):
@@ -1544,7 +1620,7 @@ class MultiMethylAtacCageAtlases(MultimethylMultitaskIOHandler):
                     onehot_dna_list[idx] = sample_dna_encoding[:,0:4]
                     
             # Load and parse out cpgs (returned as dict with meth fraction,valid CG sites per sample)
-            methylation_fractions_list,valid_cpgs_list = label_specifier_dict['cpg_handler'].load_cpg_batch(sample_list)
+            methylation_fractions_list,valid_cpgs_list = label_specifier_dict['cpg_handler'].load_cpg_batch(sample_list,sequence_list=sequence_list)
             for idx,sample_valid_cpg_encoding in enumerate(valid_cpgs_list):
                 methylation_info_list[idx][:,3*label_specifier_dict['celltype_index']+2] = sample_valid_cpg_encoding
 

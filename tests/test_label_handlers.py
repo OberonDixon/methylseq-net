@@ -100,3 +100,24 @@ def test_depth_files_must_match_signal_files(tracks):
             depth_bigwig_files=[],
             label_bin_size=BIN_SIZE,
         )
+
+
+def test_bigwig_total_counts_cache_gives_the_same_normalization_and_is_used_on_the_second_call(tmp_path, monkeypatch):
+    import json
+    import pyBigWig
+    from methylseqnet import builders
+    path = tmp_path / 'a.bw'
+    with pyBigWig.open(str(path), 'w') as bw:
+        bw.addHeader([('chr1', 1000), ('chr2', 500)])
+        bw.addEntries(['chr1', 'chr1', 'chr2'], [0, 100, 0], ends=[50, 200, 10], values=[2.0, 3.0, 5.0])
+    kwargs = dict(bigwig_files=[path], label_bin_size=10, normalize_counts_per=1e9)
+    uncached = builders.MultiBigWigLabelHandler(**kwargs)
+    cache = tmp_path / 'cache'
+    cached = builders.MultiBigWigLabelHandler(**kwargs, total_counts_cache_dir=str(cache))
+    assert cached.counts_normalization == pytest.approx(uncached.counts_normalization, rel=1e-12)
+    files = list(cache.glob('a.bw.*.total.json'))
+    assert len(files) == 1 and json.load(open(files[0]))['total_counts'] == pytest.approx(2 * 50 + 3 * 100 + 5 * 10)
+    # a second handler reads the cache: it must not open the bigwig again
+    monkeypatch.setattr(builders.pyBigWig, 'open', lambda *a, **k: (_ for _ in ()).throw(AssertionError('bigwig was scanned again')))
+    again = builders.MultiBigWigLabelHandler(**kwargs, total_counts_cache_dir=str(cache))
+    assert again.counts_normalization == cached.counts_normalization
