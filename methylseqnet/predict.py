@@ -41,7 +41,14 @@ class Predictor:
         device: str = 'auto',
         supplemental_outputs: set = set(),
         remove_crop_for_variable_input_length: bool = False,
+        crop_off_output: int | None = None,
+        crop_off_conditioning_input: int | None = None,
     ):
+        for name, value in (("crop_off_output", crop_off_output), ("crop_off_conditioning_input", crop_off_conditioning_input)):
+            if value is not None and value < 0:
+                raise ValueError(f"{name} must be >= 0, got {value}")
+        if remove_crop_for_variable_input_length and (crop_off_output is not None or crop_off_conditioning_input is not None):
+            raise ValueError("crop_off_output / crop_off_conditioning_input cannot be combined with remove_crop_for_variable_input_length")
         if device == 'auto':
             self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         else:
@@ -65,6 +72,10 @@ class Predictor:
                         module.crop = nn.Identity()
                     if hasattr(module, 'cropping'):
                         module.cropping = nn.Identity()
+        if crop_off_output is not None:
+            self.model.crop_off_output = crop_off_output
+        if crop_off_conditioning_input is not None:
+            self.model.crop_off_conditioning_input = crop_off_conditioning_input
         self.model.eval()
         self.supplemental_predict_outputs_at_load_time = self.model.supplemental_predict_outputs
         self.true_conditioning_state_weight_at_load_time = self.model.true_conditioning_state_weight
@@ -499,7 +510,7 @@ class Predictor:
     def __del__(self):
         try:
             self._restore_model_state()
-        except TypeError:
+        except (TypeError, AttributeError):
             pass
 
 def main():
@@ -526,6 +537,8 @@ def main():
     parser.add_argument("--supplemental-outputs", nargs="*", required=False, default=DEFAULT_SUPPLEMENTAL_OUTPUTS, help=f"Supplemental outputs to include in predictions. Default: {DEFAULT_SUPPLEMENTAL_OUTPUTS}")
     parser.add_argument("--synthetic-cpg", action='store_true', help="If set, add synthetic CpG data.")
     parser.add_argument("--variable-input-length", action='store_true', help="If set, sequence length can be any integer multiple of 128 that is >=16384.")
+    parser.add_argument("--crop-off-output", type=int, default=None, help="If set, override the model's crop_off_output for prediction: output bins removed from each side. Cannot be combined with --variable-input-length.")
+    parser.add_argument("--crop-off-conditioning-input", type=int, default=None, help="If set, override the model's crop_off_conditioning_input for prediction: bp removed from each side of the conditioning input. Cannot be combined with --variable-input-length.")
     parser.add_argument("--center-methyl-frac", type=float, default=0.05, help="Fraction of CpGs methylated in the center window.")
     parser.add_argument("--gpus", type=int, default=1, help="Number of GPUs to use")
     parser.add_argument("--num-workers", type=int, default=8, help="Number of data loader workers")
@@ -535,10 +548,17 @@ def main():
     if len(args.dataset_keys) != len(args.dataset_files):
         parser.error(f"--dataset-keys ({len(args.dataset_keys)}) and --dataset-files ({len(args.dataset_files)}) must have the same number of arguments")
 
+    if args.variable_input_length and (args.crop_off_output is not None or args.crop_off_conditioning_input is not None):
+        parser.error("--crop-off-output / --crop-off-conditioning-input cannot be combined with --variable-input-length")
+    if (args.crop_off_output is not None and args.crop_off_output < 0) or (args.crop_off_conditioning_input is not None and args.crop_off_conditioning_input < 0):
+        parser.error("--crop-off-output and --crop-off-conditioning-input must be >= 0")
+
     common = dict(
         true_conditioning_state_weight=args.true_conditioning_state_weight,
         supplemental_outputs=set(args.supplemental_outputs),
         remove_crop_for_variable_input_length=args.variable_input_length,
+        crop_off_output=args.crop_off_output,
+        crop_off_conditioning_input=args.crop_off_conditioning_input,
     ) 
     if args.model_source == "huggingface":
         if args.model_identifier is not None:

@@ -19,7 +19,7 @@ The `predict::Predictor` class implements both `from_release(**kwargs)` and `fro
 
 ```
 usage: methylseqnet-predict [-h] --dataset-keys DATASET_KEYS [DATASET_KEYS ...] --dataset-files DATASET_FILES [DATASET_FILES ...] [--model-source {local,huggingface}] [--model-identifier MODEL_IDENTIFIER] [--checkpoints-dir CHECKPOINTS_DIR] [--hf-base HF_BASE] [--hf-version HF_VERSION] [--hf-repo HF_REPO]
-                            [--true-conditioning-state-weight TRUE_CONDITIONING_STATE_WEIGHT] [--no-targets] [--supplemental-outputs [SUPPLEMENTAL_OUTPUTS ...]] [--synthetic-cpg] [--variable-input-length] [--center-methyl-frac CENTER_METHYL_FRAC] [--gpus GPUS] [--num-workers NUM_WORKERS]
+                            [--true-conditioning-state-weight TRUE_CONDITIONING_STATE_WEIGHT] [--no-targets] [--supplemental-outputs [SUPPLEMENTAL_OUTPUTS ...]] [--synthetic-cpg] [--variable-input-length] [--crop-off-output CROP_OFF_OUTPUT] [--crop-off-conditioning-input CROP_OFF_CONDITIONING_INPUT] [--center-methyl-frac CENTER_METHYL_FRAC] [--gpus GPUS] [--num-workers NUM_WORKERS]
 
 Run predictions with a specified model.
 
@@ -47,6 +47,10 @@ options:
   --synthetic-cpg       If set, add synthetic CpG data.
   --variable-input-length
                         If set, sequence length can be any integer multiple of 128 that is >=16384.
+  --crop-off-output CROP_OFF_OUTPUT
+                        If set, override the model's crop_off_output for prediction: output bins removed from each side. Cannot be combined with --variable-input-length.
+  --crop-off-conditioning-input CROP_OFF_CONDITIONING_INPUT
+                        If set, override the model's crop_off_conditioning_input for prediction: bp removed from each side of the conditioning input. Cannot be combined with --variable-input-length.
   --center-methyl-frac CENTER_METHYL_FRAC
                         Fraction of CpGs methylated in the center window.
   --gpus GPUS           Number of GPUs to use
