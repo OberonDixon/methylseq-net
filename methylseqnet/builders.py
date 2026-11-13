@@ -319,16 +319,36 @@ class SingleFastaHandler(SequenceHandler):
     This subclass handles simple fasta sequence loading from a single fasta file where the samples
     are loaded from specified, named sequences, e.g. chromosomes or named entries where the name has meaning.
     """
-    def __init__(self,ref_genome: str):
-        if os.path.isfile(ref_genome):
+    def __init__(self,ref_genome: str | dict):
+        """
+        ref_genome is either a path to an indexed fasta, or a dict {"fasta": path, "vcf": path, "haplotype": 1 or 2}
+        (optionally "sample" and "pass_only", see readers._load_vcf_fasta_sequence) to apply that haplotype's SNVs
+        to the reference on load, with no per-haplotype fasta on disk.
+        """
+        self.variant_spec = None
+        if isinstance(ref_genome, dict):
+            self.variant_spec = dict(ref_genome)
+            if "fasta" not in self.variant_spec or "vcf" not in self.variant_spec or "haplotype" not in self.variant_spec:
+                raise ValueError(f"ref_genome dict needs 'fasta', 'vcf' and 'haplotype' keys, got {sorted(self.variant_spec)}.")
+            for key in ("fasta","vcf"):
+                if not os.path.isfile(self.variant_spec[key]):
+                    raise OSError(f"{self.variant_spec[key]} does not exist.")
+            # check that the variant loading works, including the VCF index, before any sample is requested
+            pysam.VariantFile(str(self.variant_spec["vcf"])).close()
+            fasta_path = self.variant_spec["fasta"]
+        else:
+            fasta_path = ref_genome
+        if os.path.isfile(fasta_path):
             # check that pysam can open the fasta file
-            _ = pysam.FastaFile(ref_genome)
+            _ = pysam.FastaFile(fasta_path)
             self.ref_genome = ref_genome
-            fastafile = pysam.FastaFile(self.ref_genome)
+            fastafile = pysam.FastaFile(fasta_path)
             self.chrom_lengths_dict = {ref: fastafile.lengths[i] for i, ref in enumerate(fastafile.references)}
         else:
-            raise OSError(f"{ref_genome} does not exist.")
+            raise OSError(f"{fasta_path} does not exist.")
     def load_sequences(self,source,start,end):
+        if self.variant_spec is not None:
+            return load_sequence(self.variant_spec,source,start,end)
         fastafile = pysam.FastaFile(self.ref_genome)
         start_pad = 0 - min(start,0)
         chrom_length = self.chrom_lengths_dict[source]

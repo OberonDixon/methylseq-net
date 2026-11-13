@@ -59,7 +59,7 @@ def load_sequence(
             raise RuntimeError(f"Error in sequence loading for {contig}:{start}-{end} from {file_path}.") from e
     else:
         if ("fasta" in file_path and "vcf" in file_path) or file_type == "vcf_fasta":
-            raise NotImplementedError("VCF + FASTA variant loading not implemented yet.")
+            return _load_vcf_fasta_sequence(contig=contig, start=start, end=end, **file_path)
         elif ("fasta" in file_path and "chain" in file_path) or file_type == "chain_fasta":
             raise NotImplementedError("Chain + FASTA assembly liftover loading not implemented yet.")
         raise NotImplementedError(f"File type for {file_path} not supported.")
@@ -123,6 +123,79 @@ def load_masked_track(
     if nan_to_zero:
         track[np.isnan(track)] = 0
     return track, valid_mask
+
+def _load_vcf_fasta_sequence(
+    contig: str,
+    start: int | None = None,
+    end: int | None = None,
+    *,
+    fasta: str | Path,
+    vcf: str | Path,
+    haplotype: int,
+    sample: str | None = None,
+    pass_only: bool = True,
+) -> str:
+    """
+    Reference sequence with one haplotype's single-nucleotide variants applied, built live from a FASTA and a VCF.
+
+    Only SNVs are applied, so coordinates are identical to the reference and per-base labels stay aligned. This matches
+    `bcftools consensus -H <haplotype> -i 'TYPE="snp"'` for phased genotypes, with these differences:
+      * records whose FILTER is not PASS are ignored when pass_only (bcftools applies them unless filtered with -i)
+      * heterozygous unphased genotypes are not applied, since their haplotype is unknown; homozygous alt is applied
+      * at a multi-allelic site mixing SNP and indel alleles, the SNP is applied if the haplotype carries it
+        (bcftools -i 'TYPE="snp"' leaves such a site as reference)
+      * the sequence is returned upper-case
+    Indels, SVs and symbolic alleles are never applied. Alleles whose REF disagrees with the FASTA are skipped.
+
+    Args:
+        fasta: indexed reference FASTA.
+        vcf: tabix-indexed VCF (the index is looked up next to the file).
+        haplotype: 1 or 2; takes GT[haplotype-1] of the sample.
+        sample: sample to read genotypes from; the first sample in the VCF if None.
+        pass_only: ignore records whose FILTER is not PASS.
+    """
+    import pysam
+    if haplotype not in (1, 2):
+        raise ValueError(f"haplotype must be 1 or 2, got {haplotype}.")
+    reference = pysam.FastaFile(str(fasta))
+    variants = pysam.VariantFile(str(vcf))
+    try:
+        if sample is None:
+            sample = next(iter(variants.header.samples), None)
+            if sample is None:
+                raise ValueError(f"{vcf} has no samples to take genotypes from.")
+        elif sample not in variants.header.samples:
+            raise ValueError(f"Sample {sample} not in {vcf}.")
+        if start is None or end is None:
+            start, end = 0, reference.get_reference_length(contig)
+        chrom_length = reference.get_reference_length(contig)
+        start_pad = 0 - min(start, 0)
+        end_pad = max(end, chrom_length) - chrom_length
+        lo, hi = max(start, 0), min(end, chrom_length)
+        bases = list(reference.fetch(contig, lo, hi).upper())
+        for record in (variants.fetch(contig, lo, hi) if lo < hi else []):
+            if pass_only and list(record.filter.keys()) != ["PASS"]:
+                continue
+            call = record.samples[sample]
+            genotype = call["GT"]
+            if genotype is None or len(genotype) != 2 or None in genotype:
+                continue
+            allele_index = genotype[haplotype - 1]
+            if allele_index == 0:
+                continue
+            if genotype[0] != genotype[1] and not call.phased:
+                continue
+            alt = record.alleles[allele_index]
+            if len(record.ref) != 1 or len(alt) != 1 or not alt.isalpha():
+                continue
+            position = record.start - lo
+            if not 0 <= position < len(bases) or bases[position] != record.ref.upper():
+                continue
+            bases[position] = alt.upper()
+    finally:
+        reference.close()
+        variants.close()
+    return start_pad * "N" + "".join(bases) + end_pad * "N"
 
 def _load_fasta_sequence(
     file_path: str | Path,
