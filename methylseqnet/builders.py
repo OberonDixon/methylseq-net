@@ -1729,6 +1729,10 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
                              with min_phased_fraction only: the Fiber-seq signal (e.g. the all-reads accessible-read
                              counts bigwig) of all reads of the cell line, a single file without phases, which the
                              phased fraction of the Fiber-seq reads is relative to; None if no Fiber-seq.
+        vcf_file             optional column, used only with apply_variants=True: the phased, tabix-indexed VCF of
+                             the cell line, whose SNVs are applied to the reference sequence of each phase
+        vcf_sample           optional column: the VCF sample to take genotypes from; the first sample if omitted
+    The optional columns may be left out of the file or placed after the required ones, in either order.
     'None' or an empty cell means not provided. Blank lines and lines starting with '#' are skipped.
     Every cell line gets a methylation state, and a Fiber-seq and/or RNA track unless omitted; an omitted
     task has no track at all (rather than a masked one). Tracks are ordered by cell line, Fiber-seq then RNA.
@@ -1752,6 +1756,17 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
     labels, which are per-molecule rates, are on this scale without any rescaling. A cell line given as
     unphased//unphased (a haploid line) has labels equal to its unphased labels.
 
+    Selecting cell lines: state_names (default None, all rows) keeps only the rows with those state_names, in the
+    order of the file, so that one TSV serves the whole set of lines and any subset of it. A name not in the file is
+    an error.
+
+    Variant sequences (inference only): the sequence is shared by all cell lines, which is right for training on the
+    reference genome. With apply_variants=True each phase's sequence is instead the reference with the SNVs of the
+    selected cell line's vcf_file applied, phase i taking haplotype i+1 (see readers._load_vcf_fasta_sequence), with
+    no haplotype fasta on disk. The labels are unchanged, and the methylation channels still come from the methylation
+    files (the sequence only gates them by base). Since the sequence of a dataset is shared by its cell lines, this
+    requires exactly one selected cell line and two phases.
+
     Masking poorly phased loci: with min_phased_fraction (default None, no masking) the bins where fewer than that
     fraction of the reads could be phased are masked, separately for each task (the Fiber-seq of a cell line, its
     RNA), in every phase, so the loss and the validation metrics leave them out. Where reads cannot be phased they
@@ -1764,6 +1779,7 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
     unphased file (a haploid line). The labels at masked bins are kept as computed.
     """
     TSV_COLUMNS = ['state_name','methylation_files','fiberseq_files','fiberseq_depth_files','rna_files','rna_depth_files','unphased_rna_file','unphased_rna_depth_files','unphased_fiberseq_file']
+    OPTIONAL_TSV_COLUMNS = ['vcf_file','vcf_sample']
 
     def __init__(
             self,
@@ -1784,6 +1800,8 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
             fiberseq_handler_cls = MultiBigWigLabelHandler,
             rna_depth_correction: bool=False,
             min_phased_fraction: float=None,
+            state_names: list=None,
+            apply_variants: bool=False,
     ):
         if min_phased_fraction is not None and not 0 < min_phased_fraction <= 1:
             raise ValueError(f"min_phased_fraction must be in (0, 1] or None, got {min_phased_fraction}.")
@@ -1796,6 +1814,12 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
 
         self.num_phases = len(sequence_files_by_phase)
         cell_lines = self._parse_cell_lines_tsv(cell_lines_tsv, self.num_phases)
+        if state_names is not None:
+            state_names = [state_names] if isinstance(state_names, str) else list(state_names)
+            unknown = sorted(set(state_names) - {cell_line['state_name'] for cell_line in cell_lines})
+            if unknown:
+                raise ValueError(f"state_names {unknown} not in {cell_lines_tsv}, which has {[cell_line['state_name'] for cell_line in cell_lines]}.")
+            cell_lines = [cell_line for cell_line in cell_lines if cell_line['state_name'] in state_names]
         self.state_names = [cell_line['state_name'] for cell_line in cell_lines]
 
         if self.normalize_phased_to_unphased_counts:
@@ -1803,11 +1827,27 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
             phased_rna_kwargs['normalize_counts_per'] = None
         else:
             phased_rna_kwargs = kwargs_by_data_type['rna']
-        genome_names = ','.join([Path(fasta).name for fasta in sequence_files_by_phase])
+        if apply_variants:
+            if len(cell_lines) != 1:
+                raise ValueError(f"apply_variants requires exactly one selected cell line (set state_names), since the sequence is shared by the cell lines of a dataset; got {self.state_names}.")
+            if self.num_phases != 2:
+                raise ValueError(f"apply_variants requires two phases (haplotypes 1 and 2), got {self.num_phases}.")
+            vcf_file = cell_lines[0]['vcf_file']
+            if vcf_file is None:
+                raise ValueError(f"Cell line {self.state_names[0]}: apply_variants requires vcf_file in {cell_lines_tsv}.")
+            sequence_specs = [
+                {'fasta':sequence_file, 'vcf':vcf_file, 'haplotype':phase + 1,
+                 **({'sample':cell_lines[0]['vcf_sample']} if cell_lines[0]['vcf_sample'] is not None else {})}
+                for phase, sequence_file in enumerate(sequence_files_by_phase)
+            ]
+            genome_names = ','.join([f"{Path(fasta).name}+{Path(vcf_file).name}:hap{phase + 1}" for phase, fasta in enumerate(sequence_files_by_phase)])
+        else:
+            sequence_specs = list(sequence_files_by_phase)
+            genome_names = ','.join([Path(fasta).name for fasta in sequence_files_by_phase])
 
         self.sequence_handlers = [
-            SingleFastaHandler(ref_genome=sequence_file)
-            for sequence_file in sequence_files_by_phase
+            SingleFastaHandler(ref_genome=sequence_spec)
+            for sequence_spec in sequence_specs
         ]
         # Per cell line, per phase handlers. Tracks (Fiber-seq, RNA) are None if omitted for a cell line.
         self.cpg_handlers = []
@@ -1934,17 +1974,21 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
         with open(cell_lines_tsv) as f:
             lines = [line.rstrip('\n') for line in f if line.strip() and not line.startswith('#')]
         header = lines[0].split('\t')
-        if header != cls.TSV_COLUMNS:
-            raise ValueError(f"{cell_lines_tsv} header must be {cls.TSV_COLUMNS}, got {header}.")
+        optional_header = header[len(cls.TSV_COLUMNS):]
+        if header[:len(cls.TSV_COLUMNS)] != cls.TSV_COLUMNS or len(set(optional_header)) != len(optional_header) or not set(optional_header) <= set(cls.OPTIONAL_TSV_COLUMNS):
+            raise ValueError(f"{cell_lines_tsv} header must be {cls.TSV_COLUMNS}, optionally followed by {cls.OPTIONAL_TSV_COLUMNS}, got {header}.")
         for line in lines[1:]:
             fields = line.split('\t')
-            if len(fields) != len(cls.TSV_COLUMNS):
-                raise ValueError(f"{cell_lines_tsv}: expected {len(cls.TSV_COLUMNS)} tab-separated fields, got {len(fields)} in: {line}")
-            row = dict(zip(cls.TSV_COLUMNS, fields))
+            if len(fields) != len(header):
+                raise ValueError(f"{cell_lines_tsv}: expected {len(header)} tab-separated fields, got {len(fields)} in: {line}")
+            row = dict(zip(header, fields))
             name = row['state_name'].strip()
             if name in ('','None'):
                 raise ValueError(f"{cell_lines_tsv}: state_name is required, but is empty in: {line}")
             cell_line = {'state_name':name}
+            for column in cls.OPTIONAL_TSV_COLUMNS:
+                value = row.get(column, 'None').strip()
+                cell_line[column] = None if value in ('','None') else value
             for column in ('methylation_files','fiberseq_files','rna_files'):
                 cell_line[column] = split_field(row[column], name, column)
             depth_files = split_field(row['fiberseq_depth_files'], name, 'fiberseq_depth_files')

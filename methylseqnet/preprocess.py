@@ -246,11 +246,12 @@ def preprocess_datasets():
     parser.add_argument("--subset", required=False, default='all', help="Subset to process (e.g., train, test, validation, or all). Defaults to all.")
     parser.add_argument("--sequential", action="store_true", help="Run in sequential mode instead of parallel.")
     parser.add_argument("--workers", required=False, default="all", help="max_workers across which to parallelize. Defaults to all.")
+    parser.add_argument("--gin-param", action="append", default=[], help="Gin binding that overrides the config file, e.g. \"PhasedFiberRNA.state_names=['HepG2']\". Repeatable.")
 
     args = parser.parse_args(sys.argv[1:])
 
-    # Initialize gin-config with the provided config file
-    gin.parse_config_file(args.config)
+    # Initialize gin-config with the provided config file, then the command line bindings, which take precedence
+    gin.parse_config_files_and_bindings([args.config], args.gin_param)
 
     # Create an instance of the PreprocessingPipeline class
     pipeline = PreprocessingPipeline()

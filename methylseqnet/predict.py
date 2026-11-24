@@ -19,6 +19,7 @@ from torch import nn
 from tqdm.auto import tqdm
 import numpy as np
 import pandas as pd
+import h5py
 from captum.attr import Attribution, IntegratedGradients
 from lightning import Trainer
 
@@ -116,8 +117,28 @@ class Predictor:
         gpus: int = 1,
         num_workers: int = 4,
         no_targets: bool = False,
+        restrict_to_dataset_tasks: bool = False,
         **kwargs,
     ):
+        """
+        restrict_to_dataset_tasks (default False, all tasks of the dataset key as always): predict and save only the tasks
+        that each dataset file describes in its own io_mappings, matched to those of its dataset key by (state_name,
+        data_type), in the order of the file's tracks. Meant for files with a subset of a dataset key's tasks, e.g. one cell
+        line; the predictions then line up with the file's targets. See ConditionedSeqNN.add_dataset_view.
+        """
+        if restrict_to_dataset_tasks:
+            if not isinstance(dataset_path, dict):
+                raise ValueError("restrict_to_dataset_tasks needs dataset_path as {dataset_key: file}, to know which tasks to take the file's from.")
+            views = {}
+            for base_key, dataset_file in dataset_path.items():
+                dataset_file = Path(dataset_file)
+                view_key = f"{base_key}:{dataset_file.parent.name}/{dataset_file.stem}"
+                if view_key not in self.model.dataset_keys:
+                    with h5py.File(dataset_file, 'r') as f:
+                        dataset_io_mappings_df = pd.read_csv(StringIO(f.attrs['io_mappings']), sep='\t')
+                    self.model.add_dataset_view(view_key, base_key, dataset_io_mappings_df)
+                views[view_key] = dataset_file
+            dataset_path = views
         data_module = MethylSeqDataModule(
             predict_dataset_file = dataset_path,
             batch_size = 1,
@@ -534,6 +555,7 @@ def main():
     parser.add_argument("--hf-repo", default=DEFAULT_REPO, help="[hf] repo id")
     parser.add_argument("--true-conditioning-state-weight", type=float, default=None, help="If set, override the model's true_conditioning_state_weight with this value for prediction.")
     parser.add_argument("--no-targets", action='store_true', help="If set, do not include target tracks in the output H5 files.")
+    parser.add_argument("--restrict-to-dataset-tasks", action='store_true', help="If set, predict and save only the tasks that each dataset file describes in its own io_mappings (matched to the tasks of its --dataset-keys entry by state_name and data_type), in the order of the file's tracks, instead of all tasks of the dataset key. For files with a subset of the tasks, such as one cell line.")
     parser.add_argument("--supplemental-outputs", nargs="*", required=False, default=DEFAULT_SUPPLEMENTAL_OUTPUTS, help=f"Supplemental outputs to include in predictions. Default: {DEFAULT_SUPPLEMENTAL_OUTPUTS}")
     parser.add_argument("--synthetic-cpg", action='store_true', help="If set, add synthetic CpG data.")
     parser.add_argument("--variable-input-length", action='store_true', help="If set, sequence length can be any integer multiple of 128 that is >=16384.")
@@ -622,6 +644,7 @@ def main():
             gpus = args.gpus,
             num_workers = args.num_workers,
             no_targets = args.no_targets,
+            restrict_to_dataset_tasks = args.restrict_to_dataset_tasks,
             transforms = transforms,
         )
 

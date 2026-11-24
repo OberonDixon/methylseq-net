@@ -255,3 +255,157 @@ def test_haploid_cell_line_has_the_unphased_labels(tmp_path, cell_line_files):
     unphased = (COUNTS_HAP1 + COUNTS_HAP2 + COUNTS_UNPHASED_ONLY) / BIN / depth_ratio(DEPTH_ALL)
     assert np.allclose(labels[0, :, 0], unphased, rtol=1e-4, atol=1e-9)
     assert np.allclose(labels[1, :, 0], unphased, rtol=1e-4, atol=1e-9)
+
+
+# ---- cell line selection, optional VCF columns and variant sequences
+
+VCF_HEADER = """##fileformat=VCFv4.2
+##FILTER=<ID=PASS,Description="All filters passed">
+##contig=<ID=chr1,length=1024>
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2
+"""
+
+
+def write_vcf(path, records):
+    """records: (1-based position, ref, alt, genotype of S1, genotype of S2); returns the bgzipped, indexed path."""
+    plain = str(path)
+    with open(plain, 'w') as f:
+        f.write(VCF_HEADER)
+        for position, ref, alt, gt1, gt2 in records:
+            f.write(f"chr1\t{position}\t.\t{ref}\t{alt}\t.\tPASS\t.\tGT\t{gt1}\t{gt2}\n")
+    pysam.tabix_index(plain, preset='vcf', force=True)
+    return plain + '.gz'
+
+
+def variant_handler(tmp_path, files, rows, **kwargs):
+    header = '\t'.join(PhasedFiberRNA.TSV_COLUMNS + ['vcf_file', 'vcf_sample'])
+    path = tmp_path / 'variant_cell_lines.tsv'
+    path.write_text('\n'.join([header, *['\t'.join(row) for row in rows]]) + '\n')
+    return PhasedFiberRNA(
+        sequence_files_by_phase=[files['fasta'], files['fasta']],
+        cell_lines_tsv=path,
+        label_bin_size=BIN,
+        label_num_bins=NUM_BINS,
+        rna_handler_cls=MultiBedGzLabelHandler,
+        kwargs_by_data_type={
+            'methylation': {'binarize': False, 'threshold': None, 'extend_cpg_sites': True, 'cpg_values_rescale': 0.01},
+            'fiberseq': {'normalize_counts_per': 1e9, 'scale': 1, 'clip': 32},
+            'rna': {'normalize_counts_per': None, 'scale': 1, 'clip': 1e12},
+        },
+        **kwargs,
+    )
+
+
+def line_row(files, name, vcf='None', sample='None'):
+    methylation = f"{files['methylation']};{files['methylation']}"
+    return [name, methylation, 'None', 'None', f"{files['rna_hap1']};{files['rna_hap2']}", 'None', 'None', 'None', 'None', vcf, sample]
+
+
+def test_parse_reads_optional_vcf_columns_and_tolerates_their_absence(tmp_path):
+    with_columns = tmp_path / 'with.tsv'
+    with_columns.write_text('\t'.join(PhasedFiberRNA.TSV_COLUMNS + ['vcf_sample', 'vcf_file']) + '\n'
+                            + '\t'.join(['A', 'm1;m2', 'f1;f2', 'None', 'None', 'None', 'None', 'None', 'None', 'S2', 'calls.vcf.gz']) + '\n')
+    (line,) = PhasedFiberRNA._parse_cell_lines_tsv(with_columns, num_phases=2)
+    assert (line['vcf_file'], line['vcf_sample']) == ('calls.vcf.gz', 'S2')
+    without = write_tsv(tmp_path, ['A', 'm1;m2', 'f1;f2', 'None', 'None', 'None', 'None', 'None', 'None'])
+    (line,) = PhasedFiberRNA._parse_cell_lines_tsv(without, num_phases=2)
+    assert line['vcf_file'] is None and line['vcf_sample'] is None
+
+
+def test_parse_rejects_unknown_or_repeated_optional_columns(tmp_path):
+    for extra in (['unknown'], ['vcf_file', 'vcf_file']):
+        bad = tmp_path / 'bad.tsv'
+        bad.write_text('\t'.join(PhasedFiberRNA.TSV_COLUMNS + extra) + '\n'
+                       + '\t'.join(['A', 'm1;m2', 'f1;f2'] + ['None'] * (len(PhasedFiberRNA.TSV_COLUMNS) - 3 + len(extra))) + '\n')
+        with pytest.raises(ValueError):
+            PhasedFiberRNA._parse_cell_lines_tsv(bad, num_phases=2)
+
+
+def test_state_names_selects_cell_lines_in_file_order(tmp_path, cell_line_files):
+    rows = [line_row(cell_line_files, name) for name in ('A', 'B', 'C')]
+    assert variant_handler(tmp_path, cell_line_files, rows).state_names == ['A', 'B', 'C']
+    selected = variant_handler(tmp_path, cell_line_files, rows, state_names=['C', 'A'])
+    assert selected.state_names == ['A', 'C'] and selected.num_cell_lines == 2
+    assert [mapping['state_name'] for mapping in selected.io_mappings_list] == ['A', 'C']
+    assert [mapping['cell_type'] for mapping in selected.io_mappings_list] == [0, 1]
+    assert variant_handler(tmp_path, cell_line_files, rows, state_names='B').state_names == ['B']
+    with pytest.raises(ValueError):
+        variant_handler(tmp_path, cell_line_files, rows, state_names=['D'])
+
+
+def test_apply_variants_gives_each_phase_its_haplotype_sequence(tmp_path, cell_line_files):
+    # the fasta is ACGT repeated: the 1-based position 2 is C (0-based 1), 4 is T (0-based 3)
+    vcf = write_vcf(tmp_path / 'calls.vcf', [(2, 'C', 'T', '1|0', '0|1'), (4, 'T', 'A', '0|1', '0|0')])
+    rows = [line_row(cell_line_files, 'A', vcf), line_row(cell_line_files, 'B', vcf, 'S2')]
+    writer = SequenceWriter()
+    handler = variant_handler(tmp_path, cell_line_files, rows, state_names=['A'], apply_variants=True)
+    handler.process_batch([0], [{'source': 'chr1', 'start': 0, 'end': CONTIG_LENGTH}], writer, threading.Lock())
+    reference = 'ACGT' * (CONTIG_LENGTH // 4)
+    assert decode(writer.onehot[0][0]) == reference[:1] + 'T' + reference[2:]
+    assert decode(writer.onehot[0][1]) == reference[:3] + 'A' + reference[4:]
+    # the other sample of the same vcf, with its own genotypes
+    writer = SequenceWriter()
+    other = variant_handler(tmp_path, cell_line_files, rows, state_names=['B'], apply_variants=True)
+    other.process_batch([0], [{'source': 'chr1', 'start': 0, 'end': CONTIG_LENGTH}], writer, threading.Lock())
+    assert decode(writer.onehot[0][0]) == reference
+    assert decode(writer.onehot[0][1]) == reference[:1] + 'T' + reference[2:]
+    # without the flag the same files give the reference on both phases
+    writer = SequenceWriter()
+    plain = variant_handler(tmp_path, cell_line_files, rows, state_names=['A'])
+    plain.process_batch([0], [{'source': 'chr1', 'start': 0, 'end': CONTIG_LENGTH}], writer, threading.Lock())
+    assert decode(writer.onehot[0][0]) == decode(writer.onehot[0][1]) == reference
+    assert 'calls.vcf.gz' in handler.io_mappings_list[0]['genome'] and 'calls.vcf.gz' not in plain.io_mappings_list[0]['genome']
+
+
+def test_apply_variants_requires_one_cell_line_with_a_vcf(tmp_path, cell_line_files):
+    vcf = write_vcf(tmp_path / 'calls.vcf', [(2, 'C', 'T', '1|0', '0|1')])
+    both = [line_row(cell_line_files, 'A', vcf), line_row(cell_line_files, 'B', vcf)]
+    with pytest.raises(ValueError):
+        variant_handler(tmp_path, cell_line_files, both, apply_variants=True)
+    with pytest.raises(ValueError):
+        variant_handler(tmp_path, cell_line_files, [line_row(cell_line_files, 'A')], apply_variants=True)
+
+
+def decode(onehot):
+    """Sequence of a (length, 4) or (4, length) one-hot array, ACGT order; N where all zero."""
+    onehot = np.asarray(onehot, dtype=float)
+    if onehot.shape[0] == 4 and onehot.shape[1] != 4:
+        onehot = onehot.T
+    return ''.join('ACGT'[row.argmax()] if row.max() > 0 else 'N' for row in onehot)
+
+
+class SequenceWriter:
+    def write_chunk(self, indices_list, sample_specifier_list, onehot_dna_list, methylation_info_list, label_list, mask_list):
+        self.onehot = onehot_dna_list  # per sample: (phases, ...) one-hot sequence
+
+
+def test_gin_param_overrides_the_config_file(tmp_path, monkeypatch):
+    import gin
+    import sys
+    from methylseqnet import preprocess
+
+    @gin.configurable('cli_probe')
+    def probe(value='from_file'):
+        return value
+
+    seen = {}
+
+    class StubPipeline:
+        def __init__(self):
+            seen['value'] = probe()
+        def process_samples(self, **kwargs):
+            pass
+
+    config = tmp_path / 'probe.gin'
+    config.write_text("cli_probe.value = 'from_file'\n")
+    monkeypatch.setattr(preprocess, 'PreprocessingPipeline', StubPipeline)
+    gin.clear_config()
+    monkeypatch.setattr(sys, 'argv', ['preprocess', '--config', str(config), '--sequential'])
+    preprocess.preprocess_datasets()
+    assert seen['value'] == 'from_file'
+    gin.clear_config()
+    monkeypatch.setattr(sys, 'argv', ['preprocess', '--config', str(config), '--sequential', '--gin-param', "cli_probe.value='from_cli'"])
+    preprocess.preprocess_datasets()
+    assert seen['value'] == 'from_cli'
+    gin.clear_config()

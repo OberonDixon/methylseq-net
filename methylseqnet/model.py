@@ -529,6 +529,61 @@ class ConditionedSeqNN(L.LightningModule):
         self.dataset_keys = set(self.num_states.keys())
         assert max(io_mappings_df['absolute_channel']) == self.out_tracks - 1, f"Absolute channel counts from io_mappings {max(io_mappings_df['absolute_channel'])+1} does not match out_tracks {self.out_tracks} passed to __init__"
     
+    def add_dataset_view(self, view_key, base_key, dataset_io_mappings_df):
+        """
+        Register a dataset key whose tasks are the subset of the tasks of base_key that a dataset file describes, so that
+        a file with a few of the tasks (e.g. one cell line) predicts and saves only those, in the order of the file's tracks.
+
+        The tasks are matched as everywhere else, by (state_name, data_type) (see CompositeDataset.get_io_mappings_str).
+        Each row of dataset_io_mappings_df (the io_mappings of the file) must match exactly one task of base_key, and
+        the view's rows are copies of those with the absolute_channel and absolute_cell_type of the model, and the
+        channel and cell_type of the file. The view is a key like any other: num_states, cell_type_list_per_dataset and
+        the channels selected in predict_step follow from its rows, so a one-cell-line file runs one conditioning state
+        in the imputed path too. Rows with the same absolute channel as earlier rows are listed once for the 'all' key,
+        and the view's rows come last, so 'all' and the other keys are unchanged. base_key can be 'all', to match
+        the tasks of every dataset of the model.
+
+        A model or file whose io_mappings have no state_name column has no names to match by, which is an error.
+        """
+        df = self.get_io_mappings_df()
+        if view_key in self.dataset_keys:
+            raise ValueError(f"Dataset key {view_key} already exists in the model.")
+        if base_key not in self.dataset_keys:
+            raise ValueError(f"Base dataset key {base_key} not found in model dataset_keys {sorted(self.dataset_keys)}.")
+        for name, table in (("the model's", df), ("the dataset file's", dataset_io_mappings_df)):
+            if 'state_name' not in table.columns:
+                raise ValueError(f"{name} io_mappings have no state_name column, so its tasks cannot be matched by name.")
+        base_df = df if base_key == 'all' else df[df['dataset_key'] == base_key]
+        base_df = base_df.drop_duplicates('absolute_channel').copy()
+        base_df['state_name'] = base_df['state_name'].where(base_df['state_name'].notna(), '').astype(str).str.strip()
+        if base_df.duplicated(['state_name', 'data_type'], keep=False).any():
+            raise ValueError(f"Dataset key {base_key} has several tracks with the same state_name and data_type, which cannot be matched by name.")
+        base_by_task = {(row['state_name'], row['data_type']): row for _, row in base_df.iterrows()}
+
+        file_df = dataset_io_mappings_df.sort_values('channel').copy()
+        file_df['state_name'] = file_df['state_name'].where(file_df['state_name'].notna(), '').astype(str).str.strip()
+        if (file_df['state_name'] == '').any():
+            raise ValueError("The dataset file has tracks without a state_name, which cannot be matched by name.")
+        if file_df.duplicated(['state_name', 'data_type'], keep=False).any():
+            raise ValueError("The dataset file has several tracks with the same state_name and data_type, which cannot be matched by name.")
+        missing = [(row['state_name'], row['data_type']) for _, row in file_df.iterrows() if (row['state_name'], row['data_type']) not in base_by_task]
+        if missing:
+            raise ValueError(f"Tasks (state_name, data_type) of the dataset file not in dataset key {base_key}: {missing}.")
+        view_rows = []
+        for _, file_row in file_df.iterrows():
+            view_row = base_by_task[(file_row['state_name'], file_row['data_type'])].copy()
+            view_row['dataset_key'] = view_key
+            view_row['channel'] = int(file_row['channel'])
+            view_row['cell_type'] = int(file_row['cell_type'])
+            view_rows.append(view_row)
+        view_df = pd.DataFrame(view_rows)
+        if (view_df.groupby('cell_type')['absolute_cell_type'].nunique() > 1).any():
+            raise ValueError("A conditioning state (cell_type) of the dataset file has tasks of several states of the model.")
+        if (view_df.groupby('absolute_cell_type')['cell_type'].nunique() > 1).any():
+            raise ValueError("A conditioning state of the model is several cell_types of the dataset file.")
+        self.set_io_mappings(pd.concat([df, view_df], ignore_index=True).to_csv(sep='\t', index=False))
+        return view_key
+
     def get_io_mappings_df(self):
         io_mappings_df = pd.read_csv(StringIO(self.io_mappings_str),sep='\t',header=0)
         return io_mappings_df
