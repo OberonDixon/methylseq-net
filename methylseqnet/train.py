@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 import argparse
 from methylseqnet.dataset import MultiMethylDataset, CompositeDataset
+from methylseqnet.callbacks import CHECKPOINT_MODES, DEFAULT_CHECKPOINT_MONITOR, MEAN_PEARSON_KEY, expected_pearson_log_keys
 from methylseqnet.callbacks import ConditionalBestScoreReset, GPUMemoryLogger, CPUMemoryLogger, HaplotypedPredLogger, ValidationMetricsLogger, RepresentationVarianceExplainedByCpGLogger, HaplotypeDifferentialMetricsLogger, SubmodulesGradientNormLogger
 from methylseqnet.model import ConditionedSeqNN
 from methylseqnet.datamodule import MethylSeqDataModule
@@ -52,6 +53,7 @@ def main(
     no_checkpoints = False,
     haplotype_metrics = False,
     track_gradients_for_modules = [],
+    checkpoint_monitor = DEFAULT_CHECKPOINT_MONITOR,
 ):
     """
     Train a ConditionedSeqNN model based on a training gin config file that specifies both architecture and training plan
@@ -69,7 +71,10 @@ def main(
         no_wandb: if True, do not save WandB logs
         no_checkpoints: if True, do not save model checkpoints
         haplotype_metrics: if True, log haplotype-specific predictions and metrics (HaplotypedPredLogger) during training; off by default
-    
+        checkpoint_monitor: the validation metric whose best value picks the best checkpoint: 'val/mean_pearson' (default; mean of the finite
+            across-dataset Pearson metrics, higher is better) or 'val/loss' (lower is better). Falls back to 'val/loss' with a warning if the model
+            has no across-dataset Pearson metrics. A run resumed from a checkpoint trained with the other monitor starts with an empty best tracker.
+
     TODO: refactor logic for resume from requeue vs starting from a possibly-differently-configured checkpoint to increase clarity and who handles what
     """
     seed_everything(random_seed, workers=True)
@@ -111,7 +116,10 @@ def main(
     # may be useful when trying different datasets, etc
     data_module.setup(stage='fit')
     model.set_io_mappings(data_module.get_io_mappings_str())
-    
+    # the across-dataset Pearson metrics the validation logger will compute, which val/mean_pearson averages
+    pearson_keys = expected_pearson_log_keys(model.get_io_mappings_df(), data_types_subset=model.data_types_subset)
+    checkpoint_monitor = resolve_checkpoint_monitor(checkpoint_monitor, pearson_keys)
+
     model_dir = Path(output_dir)/unique_identifier
     temp_checkpoint_path = model_dir/'checkpoints'/'temp-checkpoint.ckpt'
 
@@ -163,9 +171,11 @@ def main(
             # earlier rows (bogus points). resume="allow" continues the existing run.
             resume="allow",
         )
+        # so the run records which metric picked its best checkpoint (rank-zero only, handled by the logger)
+        logger.log_hyperparams({"checkpoint_monitor": checkpoint_monitor})
     else:
         logger = None
-    
+
     if model.train_stages:
         epochs_elapsed = 0
         for stage_name,stage_dict in model.train_stages.items():
@@ -207,6 +217,7 @@ Current epoch: {current_epoch+start_checkpoint_epoch}, target epoch: {target_epo
                         haplotype_metrics=haplotype_metrics,
                         starting_from_best=starting_from_best,
                         track_gradients_for_modules=track_gradients_for_modules,
+                        checkpoint_monitor=checkpoint_monitor,
                     ),
                     default_root_dir=model_dir,
                     logger=logger,
@@ -239,6 +250,7 @@ Current epoch: {current_epoch+start_checkpoint_epoch}, target epoch: {target_epo
                 haplotype_metrics=haplotype_metrics,
                 starting_from_best=starting_from_best,
                 track_gradients_for_modules=track_gradients_for_modules,
+                checkpoint_monitor=checkpoint_monitor,
             ),
             default_root_dir=model_dir,
             logger=logger,
@@ -257,6 +269,19 @@ Current epoch: {current_epoch+start_checkpoint_epoch}, target epoch: {target_epo
 
     return trainer
 
+def resolve_checkpoint_monitor(requested, pearson_keys):
+    """
+    The monitor of the best-checkpoint callback: requested, unless it is val/mean_pearson and the model has no across-dataset Pearson metrics
+    (pearson_keys, from callbacks.expected_pearson_log_keys is empty), when it falls back to val/loss with a warning rather than failing at the
+    first validation epoch for want of the monitored key.
+    """
+    if requested not in CHECKPOINT_MODES:
+        raise ValueError(f"checkpoint_monitor must be one of {sorted(CHECKPOINT_MODES)}, got {requested!r}.")
+    if requested == MEAN_PEARSON_KEY and len(pearson_keys) == 0:
+        warnings.warn(f"checkpoint_monitor {MEAN_PEARSON_KEY} needs across-dataset Pearson validation metrics, which this model does not compute; monitoring val/loss instead.")
+        return "val/loss"
+    return requested
+
 def create_callbacks(
     model_dir,
     no_checkpoints=False,
@@ -264,6 +289,7 @@ def create_callbacks(
     haplotype_metrics=False,
     starting_from_best=False,
     track_gradients_for_modules=[],
+    checkpoint_monitor=DEFAULT_CHECKPOINT_MONITOR,
 ) -> list:
     """
     Create a list of callbacks for the Trainer, including checkpointing and logging.
@@ -274,6 +300,7 @@ def create_callbacks(
         haplotype_metrics: if True, log haplotype-specific predictions and metrics (HaplotypedPredLogger) during training; off by default
         starting_from_best: if True, reset best score tracking in ConditionalBestScoreReset callback
         track_gradients_for_modules: list of module names for which to log gradient norms
+        checkpoint_monitor: validation metric whose best value picks the best checkpoint, a key of CHECKPOINT_MODES (resolve it with resolve_checkpoint_monitor first)
     """
     callbacks = [GPUMemoryLogger(),ValidationMetricsLogger(),RepresentationVarianceExplainedByCpGLogger(),HaplotypeDifferentialMetricsLogger(),CPUMemoryLogger()]
     if not no_checkpoints:
@@ -286,10 +313,11 @@ def create_callbacks(
             save_on_train_epoch_end=True, 
         )   
         # Best validation checkpoint, tracked separately
+        print(f"Best-checkpoint monitor: {checkpoint_monitor} (mode {CHECKPOINT_MODES[checkpoint_monitor]}).")
         best_val_checkpoint = ModelCheckpoint(
             dirpath=model_dir/'checkpoints',
-            monitor='val/loss',                   # Metric to track for "best" checkpoint
-            mode='min',                           # Minimize validation loss (or 'max' if you're maximizing a metric)
+            monitor=checkpoint_monitor,           # Metric to track for "best" checkpoint: val/loss (min) or val/mean_pearson (max)
+            mode=CHECKPOINT_MODES[checkpoint_monitor],
             save_top_k=1,                         # Save the best checkpoint only
             filename='best-checkpoint'+suffix,           # Name for the best checkpoint
             save_last=False                       # Don't save a 'last' checkpoint
@@ -340,6 +368,7 @@ def cli():
     parser.add_argument('--no-checkpoints', action='store_true', help='Do not save model checkpoints.')
     parser.add_argument('--haplotype-metrics', action='store_true', help='Log haplotype-specific predictions, metrics and plots (GM12878 chrX regions) at the end of each validation epoch.')
     parser.add_argument('--track-gradients-for-modules', nargs='+', type=str, required=False, default=[], help='Log gradient norms for the parameters whose names start with each given module name (off by default).')
+    parser.add_argument('--checkpoint-monitor', type=str, required=False, default=DEFAULT_CHECKPOINT_MONITOR, choices=sorted(CHECKPOINT_MODES), help='Validation metric whose best value picks the best checkpoint: val/mean_pearson (mean of the finite across-dataset Pearson metrics, higher is better) or val/loss. Falls back to val/loss if the model has no such Pearson metrics. Resuming a run with a different monitor than it was trained with starts with an empty best tracker.')
     parser.add_argument('--seed', type=int, required=False, default=(int(time.time() * 1_000_000) + os.getpid()) % (2**32), help='Random seed for reproducibility.')
     parser.add_argument(
         "--logging-level",
@@ -379,7 +408,8 @@ def cli():
         no_wandb=args.no_wandb,
         no_checkpoints=args.no_checkpoints,
         haplotype_metrics=args.haplotype_metrics,
-        track_gradients_for_modules=args.track_gradients_for_modules
+        track_gradients_for_modules=args.track_gradients_for_modules,
+        checkpoint_monitor=args.checkpoint_monitor,
     )
 
 if __name__ == '__main__':

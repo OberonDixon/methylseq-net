@@ -27,6 +27,37 @@ from methylseqnet.tensor_ops import gather_to_rank0, gather_across_ranks, cpg_de
 from methylseqnet.writers import HDF5PredictionWriter
 from methylseqnet.predict import Predictor
 
+# The scalar the best-checkpoint callback can monitor instead of val/loss: the mean of the finite across-dataset Pearson
+# validation metrics (ValidationMetricsLogger logs it together with the number of values averaged, MEAN_PEARSON_KEY + "_n").
+MEAN_PEARSON_KEY = "val/mean_pearson"
+PEARSON_CLASS_NAMES = (PearsonAcrossPositions.__name__, PearsonAcrossTasks.__name__)
+# monitor key -> mode of the best-checkpoint callback
+CHECKPOINT_MODES = {"val/loss": "min", MEAN_PEARSON_KEY: "max"}
+DEFAULT_CHECKPOINT_MONITOR = MEAN_PEARSON_KEY
+
+
+def expected_pearson_log_keys(io_mappings_df, data_types_subset=None, split_by_target_type=True, metrics_across_dataset=True,
+                              metric_classes=(PearsonAcrossPositions, PearsonAcrossTasks)):
+    """
+    The metric keys ValidationMetricsLogger logs for the across-dataset Pearson metrics of a model with these io_mappings (what MEAN_PEARSON_KEY
+    averages), mirroring which instances the logger creates. Empty if there are none, e.g. with metrics_across_dataset=False or no Pearson class.
+    """
+    keys = []
+    if not metrics_across_dataset:
+        return keys
+    for cls in metric_classes:
+        if cls.__name__ not in PEARSON_CLASS_NAMES:
+            continue
+        for dataset_key in io_mappings_df['dataset_key'].unique():
+            if split_by_target_type:
+                for data_type in io_mappings_df[io_mappings_df['dataset_key'] == dataset_key]['data_type'].unique():
+                    if data_types_subset is None or data_type in data_types_subset:
+                        keys.append(f"val/{cls.__name__}_across_dataset_{dataset_key}_{data_type}")
+            else:
+                keys.append(f"val/{cls.__name__}_across_dataset_{dataset_key}_all")
+    return keys
+
+
 class ConditionalBestScoreReset(Callback):
     def __init__(self, checkpoint_callback, reset_on_train_start):
         self.checkpoint_callback = checkpoint_callback
@@ -61,6 +92,7 @@ class ValidationMetricsLogger(Callback):
         # one independent instance per (metric, dataset_key, data_type) combination
         # so that accumulation is never mixed across keys
         self.metric_instances: dict[tuple, GenomicTensorMetric] = {}
+        self._last_mean_pearson_n = None
 
     def _get_channels_dict(self, pl_module, dataset_key):
         """
@@ -148,6 +180,24 @@ class ValidationMetricsLogger(Callback):
                 for cls in self.metric_classes:
                     self._get_or_create_instance(cls, dataset_key).update(targets, predictions, mask)
 
+    def _log_mean_pearson(self, pl_module, pearson_values):
+        """
+        Logs MEAN_PEARSON_KEY, the mean of the finite across-dataset Pearson values of this epoch (NaN, e.g. from an empty mask or no variance,
+        are left out), and MEAN_PEARSON_KEY_n, how many values it averages. Every rank has the same pooled values, so logs the same number.
+        Warns if there are no finite values (the mean is then NaN) or if the count changes from the previous epoch, since the mean is then of a different set.
+        """
+        values = np.asarray(pearson_values, dtype=float)
+        finite = values[np.isfinite(values)]
+        n = len(finite)
+        mean = float(finite.mean()) if n > 0 else float('nan')
+        pl_module.log(MEAN_PEARSON_KEY, mean, prog_bar=False, sync_dist=False)
+        pl_module.log(MEAN_PEARSON_KEY + "_n", float(n), prog_bar=False, sync_dist=False)
+        if n == 0:
+            warnings.warn(f"{MEAN_PEARSON_KEY} has no finite Pearson values this epoch ({len(values)} metrics, all NaN or none); it is NaN.")
+        elif self._last_mean_pearson_n is not None and n != self._last_mean_pearson_n:
+            warnings.warn(f"{MEAN_PEARSON_KEY} averages {n} values this epoch but {self._last_mean_pearson_n} in the previous one; its scale is not comparable between the two.")
+        self._last_mean_pearson_n = n
+
     def on_validation_epoch_end(self, train, pl_module):
         if self.metrics_per_sample:
             for cls in self.metric_classes:
@@ -166,6 +216,7 @@ class ValidationMetricsLogger(Callback):
                         #     print(f"[Rank {train.global_rank}] WARNING: {metric_name} for {data_type} has all NaN values (n={len(metric_values)})")
                         pl_module.log(f"val/{metric_name}_mean_per_sample_{data_description}", mean_metric_value, prog_bar=True, sync_dist=False)
         if self.metrics_across_dataset:
+            pearson_values = []
             for (metric_name, dataset_key, data_type), instance in self.metric_instances.items():
                 # Pool every rank's accumulated sufficient statistics into one, then compute the
                 # metric once over the true combined-epoch data, instead of averaging each rank's
@@ -180,6 +231,9 @@ class ValidationMetricsLogger(Callback):
                 else:
                     log_key = f"val/{metric_name}_across_dataset_{dataset_key}_all"
                 pl_module.log(log_key, result, prog_bar=True, sync_dist=False)
+                if metric_name in PEARSON_CLASS_NAMES:
+                    pearson_values.append(result)
+            self._log_mean_pearson(pl_module, pearson_values)
 
         # clear per-sample accumulation for next epoch; metric_instances are reset
         # at epoch_start rather than here so state is inspectable after training ends
