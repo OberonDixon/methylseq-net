@@ -7,6 +7,8 @@ from tqdm.auto import tqdm
 import warnings
 import os
 from abc import ABC, abstractmethod
+import glob
+from contextlib import ExitStack
 
 import torch
 from lightning.pytorch.callbacks import BasePredictionWriter
@@ -558,6 +560,107 @@ class BigWigWriter:
                             values=entries_chunk.tolist()       # Corresponding values
                         )
 
+SHARD_DIRNAME = "_shards"
+
+
+def _shard_path(output_dir, rank):
+    return os.path.join(output_dir, SHARD_DIRNAME, f"predictions.rank{rank:03d}.h5")
+
+
+def _create_growing_dataset(f, key, per_row_shape, source_dtype):
+    """
+    Create a dataset the way the prediction writer always has: zero rows, unlimited along axis 0, auto-chunked.
+    Shared between the writer and the shard merge so the merged file has the same layout as a directly written one.
+    """
+    string_info = h5py.check_string_dtype(source_dtype) if source_dtype is not None else None
+    if string_info is not None:
+        return f.create_dataset(key, shape=(0,), maxshape=(None,), dtype=h5py.string_dtype(encoding=string_info.encoding), chunks=True)
+    dtype = np.dtype("f4") if source_dtype is None else source_dtype  # f4 is what h5py defaulted to before this was explicit
+    return f.create_dataset(key, shape=(0, *per_row_shape), maxshape=(None, *per_row_shape), chunks=True, dtype=dtype)
+
+
+def merge_prediction_shards(shard_paths, output_path, delete_shards=True, max_block_bytes=1 << 30):
+    """
+    Merge per-rank prediction shards (as written by HDF5PredictionWriter under multi-rank prediction) into the single
+    file a one-rank run writes: row i of every dataset is dataset sample i, and the datasets, dtypes, layout and attrs
+    are the same.
+
+    Each shard holds the rows one rank computed, appended in processing order, with an 'indices' dataset giving each
+    row's index in the full dataset. The union of the shards' indices must be exactly 0..N-1; anything else (a rank
+    that died, a duplicated sample) raises and leaves the shards in place.
+
+    The merge is written to a temporary file and moved into place, so output_path is never left half-written.
+    Rows are copied in blocks of at most max_block_bytes per dataset, so memory stays bounded.
+    """
+    shard_paths = list(shard_paths)
+    if len(shard_paths) == 0:
+        raise ValueError("No prediction shards to merge.")
+    tmp_path = str(output_path) + ".merging"
+    with ExitStack() as stack:
+        shards = [stack.enter_context(h5py.File(path, "r")) for path in shard_paths]
+        keys = list(shards[0].keys())
+        for path, shard in zip(shard_paths, shards):
+            if set(shard.keys()) != set(keys):
+                raise ValueError(f"Shard {path} has datasets {sorted(shard.keys())}, expected {sorted(keys)}.")
+            for key in keys:
+                if shard[key].shape[1:] != shards[0][key].shape[1:] or shard[key].dtype != shards[0][key].dtype:
+                    raise ValueError(f"Shard {path} dataset '{key}' has shape/dtype {shard[key].shape}/{shard[key].dtype}, expected rows of {shards[0][key].shape[1:]}/{shards[0][key].dtype}.")
+        indices_per_shard = [shard["indices"][:] for shard in shards]
+        all_indices = np.concatenate(indices_per_shard)
+        n_total = len(all_indices)
+        sorted_indices = np.sort(all_indices)
+        if not np.array_equal(sorted_indices, np.arange(n_total)):
+            expected = np.arange(max(n_total, int(sorted_indices.max()) + 1 if n_total else 0))
+            missing = np.setdiff1d(expected, sorted_indices)
+            duplicated = np.unique(sorted_indices[:-1][sorted_indices[1:] == sorted_indices[:-1]]) if n_total > 1 else np.array([])
+            raise ValueError(
+                f"Prediction shards do not cover the dataset exactly once: {n_total} rows in total; "
+                f"missing indices {missing[:10].tolist()}{'...' if len(missing) > 10 else ''}, "
+                f"duplicated indices {duplicated[:10].tolist()}{'...' if len(duplicated) > 10 else ''}. "
+                f"Shards left in place: {shard_paths}"
+            )
+        source_shard = np.empty(n_total, dtype=np.int64)
+        source_row = np.empty(n_total, dtype=np.int64)
+        for shard_number, shard_indices in enumerate(indices_per_shard):
+            source_shard[shard_indices] = shard_number
+            source_row[shard_indices] = np.arange(len(shard_indices))
+
+        try:
+            with h5py.File(tmp_path, "w") as out:
+                for key in keys:
+                    template = shards[0][key]
+                    dataset = _create_growing_dataset(out, key, template.shape[1:], template.dtype)
+                    dataset.resize(n_total, axis=0)
+                    row_bytes = max(1, int(np.prod(template.shape[1:], dtype=np.int64)) * template.dtype.itemsize)
+                    block_rows = max(1, max_block_bytes // row_bytes)
+                    for start in range(0, n_total, block_rows):
+                        stop = min(start + block_rows, n_total)
+                        block = np.empty((stop - start, *template.shape[1:]), dtype=template.dtype)
+                        for shard_number, shard in enumerate(shards):
+                            positions = np.nonzero(source_shard[start:stop] == shard_number)[0]
+                            if len(positions) == 0:
+                                continue
+                            rows = source_row[start:stop][positions]
+                            order = np.argsort(rows)  # h5py needs increasing indices for fancy reads
+                            block[positions[order]] = shard[key][rows[order]]
+                        dataset[start:stop] = block
+                for attr_name, attr_value in shards[0].attrs.items():
+                    out.attrs[attr_name] = attr_value
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
+    os.replace(tmp_path, output_path)
+    if delete_shards:
+        for path in shard_paths:
+            os.remove(path)
+        shard_dir = os.path.dirname(shard_paths[0])
+        try:
+            os.rmdir(shard_dir)
+        except OSError:
+            pass  # not empty (e.g. stale shards of ranks beyond this run's world size); leave it
+
+
 class BaseHDF5Writer(ABC):
     def __init__(
         self,
@@ -573,16 +676,27 @@ class BaseHDF5Writer(ABC):
             self.output_dir = output_dir
             os.makedirs(output_dir, exist_ok=True)
         self.no_targets = no_targets
+        self._wrote_any = False
 
     def append_batch_to_h5(self, train, pl_module, prediction_dict, batch_indices, batch):
+        """
+        Single rank: write into predictions.h5, each row at its dataset index.
+        Multiple ranks: this rank appends to its own shard (rows in processing order, true dataset indices recorded in
+        'indices'); no communication happens here, so ranks may have different numbers of batches. The shards are
+        merged into predictions.h5 once prediction is over (see on_predict_end).
+        """
         if "predictions" not in prediction_dict or "specifier" not in prediction_dict:
             raise ValueError("dictionary output from predict_step method must contain 'predictions' and 'specifier' keys.")
         targets = pl_module.targets_from_batch(batch)
-        # It appears that all ranks send to rank 0 and write out - but if not, then this logic currently breaks
+        sharded = train.world_size > 1
         rank = train.global_rank
-        if rank!=0:
-            raise ValueError(f"Unexpected rank {rank}. Code in callbacks.py::HDF5PredictionWriter needs to be rewritten if ranks are not getting merged for writing, otherwise values will be missed.")
-        path = os.path.join(self.output_dir, f"predictions.h5")
+        if not sharded and rank != 0:
+            raise ValueError(f"Unexpected rank {rank} with world size {train.world_size}.")
+        if sharded:
+            path = _shard_path(self.output_dir, rank)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+        else:
+            path = os.path.join(self.output_dir, f"predictions.h5")
 
         if not self.no_targets:
             targets_shape = targets.shape[1:]
@@ -593,13 +707,12 @@ class BaseHDF5Writer(ABC):
             self.file_handles[path] = h5py.File(path, "w")
             for key, value in prediction_dict.items():
                 if key == "specifier":
-                    self.file_handles[path].create_dataset("specifier", shape=(0,), maxshape=(None,), dtype=h5py.string_dtype(encoding="utf-8"), chunks=True)
+                    _create_growing_dataset(self.file_handles[path], "specifier", (), h5py.string_dtype(encoding="utf-8"))
                 else:
-                    per_batch_shape = value.shape[1:]
-                    self.file_handles[path].create_dataset(key, shape=(0, *per_batch_shape), maxshape=(None, *per_batch_shape), chunks=True)
+                    _create_growing_dataset(self.file_handles[path], key, value.shape[1:], None)
             if not self.no_targets:
-                self.file_handles[path].create_dataset("tracks", shape=(0, *targets_shape), maxshape=(None, *targets_shape), chunks=True)
-            self.file_handles[path].create_dataset("indices", shape=(0,), maxshape=(None,), dtype="i8", chunks=True)
+                _create_growing_dataset(self.file_handles[path], "tracks", targets_shape, None)
+            _create_growing_dataset(self.file_handles[path], "indices", (), np.dtype("i8"))
             self.file_handles[path].attrs['io_mappings'] = getattr(pl_module, 'io_mappings_str', '')
 
         f = self.file_handles[path]
@@ -611,17 +724,24 @@ class BaseHDF5Writer(ABC):
             batch_indices = np.arange(self.pred_counter, self.pred_counter + predictions_np.shape[0])
             self.pred_counter += predictions_np.shape[0]
 
+        if sharded:
+            rows = np.arange(curr_size, curr_size + len(batch_indices))
+        else:
+            rows = batch_indices
+        new_size = max(curr_size, max(rows) + 1)
+
         # Resize datasets
         for key, value in prediction_dict.items():
-            f[key].resize(max(curr_size,max(batch_indices)+1), axis=0)
-            f[key][batch_indices] = value.detach().cpu().numpy() if isinstance(value, torch.Tensor) else value
+            f[key].resize(new_size, axis=0)
+            f[key][rows] = value.detach().cpu().numpy() if isinstance(value, torch.Tensor) else value
         
         if not self.no_targets:
-            f["tracks"].resize(max(curr_size,max(batch_indices)+1), axis=0)
-            f["tracks"][batch_indices] = targets_np
+            f["tracks"].resize(new_size, axis=0)
+            f["tracks"][rows] = targets_np
 
-        f["indices"].resize(max(curr_size,max(batch_indices)+1), axis=0)
-        f["indices"][batch_indices] = batch_indices
+        f["indices"].resize(new_size, axis=0)
+        f["indices"][rows] = batch_indices
+        self._wrote_any = True
 
     def __del__(self):
         self._close_all()
@@ -646,45 +766,42 @@ class HDF5PredictionWriter(BasePredictionWriter, BaseHDF5Writer):
         output_dir, 
         write_interval="batch",
         no_targets=False,
+        keep_shards=False,
     ):
         BasePredictionWriter.__init__(self,write_interval)
         BaseHDF5Writer.__init__(self,output_dir=output_dir,no_targets=no_targets,)
+        self.keep_shards = keep_shards
 
     def write_on_batch_end(self, train, pl_module, prediction, batch_indices, batch, batch_idx, dataloader_idx):
-        if train.world_size > 1:
-            rank = train.global_rank
-            world_size = train.world_size
-            
-            # these huge input tensors may slow down gathering; excluded from the gather on
-            # every rank identically, since dist.gather is a collective that every rank must
-            # call the same number of times in the same order
-            batch_to_gather = {k: v for k, v in batch.items() if k not in ('sequence', 'methylation')}
-
-            # print(f"batch keys {batch_to_gather.keys()} prediction keys {[prediction.keys()]}")
-            # print(f"world_size {world_size} rank {rank} batch indices {batch_indices}")
-
-            if rank == 0:
-                # Gather everything
-                gathered_prediction = {k: gather_to_rank0(v, world_size, rank) for k, v in prediction.items()}
-                gathered_indices = gather_to_rank0(
-                    torch.tensor(batch_indices, device=prediction['predictions'].device),
-                    world_size, rank
-                ).cpu().numpy() if batch_indices is not None else None
-                gathered_batch = {k: gather_to_rank0(v, world_size, rank) if isinstance(v, torch.Tensor) else v
-                                for k, v in batch_to_gather.items()}
-
-                self.append_batch_to_h5(train, pl_module, gathered_prediction, gathered_indices, gathered_batch)
-            else:
-                # Non-root ranks just send
-                for v in prediction.values():
-                    gather_to_rank0(v, world_size, rank)
-                if batch_indices is not None:
-                    gather_to_rank0(torch.tensor(batch_indices, device=prediction['predictions'].device), world_size, rank)
-                for v in batch_to_gather.values():
-                    if isinstance(v, torch.Tensor):
-                        gather_to_rank0(v, world_size, rank)
-        else:
-            self.append_batch_to_h5(train, pl_module, prediction, batch_indices, batch)
+        self.append_batch_to_h5(train, pl_module, prediction, batch_indices, batch)
 
     def on_predict_end(self, train, pl_module):
         self._close_all()
+        if train.world_size <= 1:
+            return
+        # Multiple ranks, each wrote a shard. Rank 0 merges them into predictions.h5 once every rank has finished
+        # writing, and no rank returns before the merged file exists.
+        rank = train.global_rank
+        if not self._wrote_any:
+            # this rank had no batches, so make sure a shard left by an earlier run cannot be mistaken for its output
+            stale = _shard_path(self.output_dir, rank)
+            if os.path.exists(stale):
+                os.remove(stale)
+        train.strategy.barrier("prediction-shards-written")
+        merge_error = None
+        if train.is_global_zero:
+            try:
+                shard_paths = [
+                    _shard_path(self.output_dir, r) for r in range(train.world_size)
+                    if os.path.exists(_shard_path(self.output_dir, r))
+                ]
+                merge_prediction_shards(
+                    shard_paths,
+                    os.path.join(self.output_dir, "predictions.h5"),
+                    delete_shards=not self.keep_shards,
+                )
+            except BaseException as e:  # still reach the barrier below, so other ranks do not wait on rank 0 forever
+                merge_error = e
+        train.strategy.barrier("prediction-shards-merged")
+        if merge_error is not None:
+            raise merge_error

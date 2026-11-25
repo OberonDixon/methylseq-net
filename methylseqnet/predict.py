@@ -115,6 +115,7 @@ class Predictor:
         dataset_path: str | Path | dict[str,str | Path],
         output_path: str | Path,
         gpus: int = 1,
+        num_nodes: int = 1,
         num_workers: int = 4,
         no_targets: bool = False,
         restrict_to_dataset_tasks: bool = False,
@@ -151,6 +152,7 @@ class Predictor:
         train = Trainer(
             accelerator="auto",
             devices=gpus,
+            num_nodes=num_nodes,
             strategy="auto",
             callbacks=[pred_writer],
             logger=False,
@@ -562,7 +564,8 @@ def main():
     parser.add_argument("--crop-off-output", type=int, default=None, help="If set, override the model's crop_off_output for prediction: output bins removed from each side. Cannot be combined with --variable-input-length.")
     parser.add_argument("--crop-off-conditioning-input", type=int, default=None, help="If set, override the model's crop_off_conditioning_input for prediction: bp removed from each side of the conditioning input. Cannot be combined with --variable-input-length.")
     parser.add_argument("--center-methyl-frac", type=float, default=0.05, help="Fraction of CpGs methylated in the center window.")
-    parser.add_argument("--gpus", type=int, default=1, help="Number of GPUs to use")
+    parser.add_argument("--gpus", type=int, default=1, help="Number of GPUs to use per node")
+    parser.add_argument("--num-nodes", type=int, default=1, help="Number of nodes (launch under srun with one task per GPU when >1)")
     parser.add_argument("--num-workers", type=int, default=8, help="Number of data loader workers")
     
     args = parser.parse_args()   
@@ -642,6 +645,7 @@ def main():
             dataset_path=dataset_path,
             output_path=output_path,
             gpus = args.gpus,
+            num_nodes = args.num_nodes,
             num_workers = args.num_workers,
             no_targets = args.no_targets,
             restrict_to_dataset_tasks = args.restrict_to_dataset_tasks,
