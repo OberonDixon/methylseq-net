@@ -87,10 +87,8 @@ class AttributionConfig:
     attribution_constructor_kwargs, attribution_kwargs: its constructor arguments, and arguments of its attribute() call (n_steps,
         internal_batch_size, ...). attribution_kwargs are added to the defaults (n_steps=10, internal_batch_size=1), so giving one keeps the other.
     freeze_parameters: switch off gradients of the model's parameters during the attribution (restored afterwards). Only the gradient with
-        respect to the conditioning state is needed, but with trainable parameters autograd keeps the activations of the whole network, including
-        the sequence trunk that does not depend on the conditioning state, for every integration step. A Borzoi model runs out of memory
-        on a 32 GB GPU without this and needs about 5-8 GiB with it. The attributions agree either way to within the run-to-run noise of the GPU
-        backward pass (about 1e-4 relative; repeating the same attribution does not give bit-identical numbers either).
+        respect to the conditioning state is needed, but with trainable parameters autograd keeps activations for the parameter gradients
+        throughout the network, including the sequence trunk that does not depend on the conditioning state, which costs much more memory.
     storage_dtype: dtype the attributions are stored as in predictions.h5. The preprocessed datasets store the conditioning state as float16.
     """
     inputs: str = "conditioning_state"

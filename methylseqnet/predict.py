@@ -142,8 +142,7 @@ class Predictor:
         """
         attribution (default None, none): an AttributionConfig makes the run also compute attributions of the predictions to the conditioning
         state and save them in predictions.h5, one dataset per target group (see methylseqnet/attribution.py). It costs about
-        n_steps forward and backward passes per target group and sample, and the conditioning state of all cell types is then in memory with
-        gradients, so it needs a large GPU (about 21 GiB for 524 kb inputs with 42 cell types).
+        n_steps forward and backward passes per target group and sample, and needs substantially more GPU memory than prediction alone.
         Multi-GPU prediction (gpus * num_nodes > 1) is not supported from a notebook, as for other multi-GPU Lightning use in this
         package: run methylseqnet-predict instead.
         restrict_to_dataset_tasks (default False, all tasks of the dataset key as always): predict and save only the tasks
