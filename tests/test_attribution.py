@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 from captum.attr import DeepLift
 
-from methylseqnet.attribution import AttributionConfig, ATTRIBUTION_KEY_PREFIX, compute_batch_attributions, group_weights, target_groups
+from methylseqnet.attribution import AttributionConfig, ATTRIBUTION_KEY_PREFIX, compute_batch_attributions, find_peaks, group_weights, target_groups
 from methylseqnet.dataset import CompositeDataset
 from methylseqnet.layers import ZeroChannels
 from methylseqnet.model import ConditionedSeqNN
@@ -75,7 +75,7 @@ def test_groups_weights_and_config():
     # a cell type with two tasks in the group counts as much as one with one
     assert group_weights(df, "atlas", groups["ATAC-seq"]).tolist() == [1.0, 1.0, 0.0]
     assert group_weights(df, "atlas", target_groups(df, "atlas", "all")["all"]).tolist() == [1.0, 0.5, 0.5]
-    # only the conditioning state is supported, the rest of the config is checked, and the defaults are the locus plots' settings
+    # only the conditioning state is supported, the rest of the config is checked, and the defaults
     with pytest.raises(NotImplementedError, match="sequence"):
         AttributionConfig(inputs="sequence")
     with pytest.raises(ValueError, match="targets"):
@@ -178,3 +178,16 @@ def test_unsupported_settings_are_rejected_and_settings_are_recorded():
     assert provenance["true_conditioning_state_weight"] == 0.5 and provenance["model_checkpoint"] == "some/checkpoint.ckpt"
     assert provenance["baseline_transform"] == "function" and '"n_steps": 10' in provenance["attribution_kwargs"]
     assert make_config().dataset_options(provenance)[ATTRIBUTION_KEY_PREFIX]["attrs"] == provenance
+    run_details = {"dataset_key": "atlas", "dataset_files": ["a.h5"], "restrict_to_dataset_tasks": False}
+    provenance = make_config().provenance(model, "some/checkpoint.ckpt", run_details)
+    assert provenance["dataset_files"] == '["a.h5"]' and provenance["restrict_to_dataset_tasks"] is False
+    assert provenance["crop_off_output"] == "unknown"  # the stub model has no crop settings
+    assert provenance["captum_version"] and provenance["methylseqnet_commit"]
+
+
+@pytest.mark.parametrize("distance", [4, 16])
+def test_find_peaks_uses_the_requested_peak_distance(distance):
+    predictions = torch.zeros(1, 2, 40)
+    predictions[..., [2, 8, 30]] = 20.0
+    positions, weights = find_peaks(predictions, peak_threshold=10, min_peak_distance_bins=distance)
+    assert positions.tolist() == ([2, 8, 30] if distance == 4 else [2, 30]) and len(weights) == len(positions)

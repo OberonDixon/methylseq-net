@@ -22,10 +22,13 @@ Each group is saved as one dataset with the shape, dtype and compression of the 
 """
 import json
 import math
+import subprocess
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Type, Set
 import warnings
 
+import captum
 import numpy as np
 import torch
 from torch import nn
@@ -39,6 +42,8 @@ TARGET_MODES = ("data_type", "all")
 ATTRIBUTION_KEY_PREFIX = "attribution_"
 # arguments of attribute() that compute_batch_attributions sets itself
 RESERVED_ATTRIBUTE_KWARGS = ("inputs", "baselines", "additional_forward_args", "target")
+# model settings that change what is predicted, or which output bins there are, recorded with the attributions
+MODEL_SETTINGS = ("crop_off_output", "crop_off_conditioning_input", "interpolate_conditioning_state_location", "conditioning_operation")
 
 
 def default_baseline_transform():
@@ -49,6 +54,25 @@ def default_baseline_transform():
 
 def default_attribution_kwargs():
     return {"n_steps": 10, "internal_batch_size": 1}
+
+
+def describe_transform(transform):
+    """Name and settings of a loader transform, for provenance."""
+    name = getattr(transform, "__name__", type(transform).__name__)
+    return {"name": name, "parameters": getattr(transform, "__dict__", {})}
+
+
+def code_version():
+    """The git commit of this methylseqnet source and whether the package had uncommitted changes, 'unknown' outside a git checkout."""
+    def git(*args):
+        return subprocess.run(
+            ["git", "--no-optional-locks", *args], cwd=Path(__file__).parent, capture_output=True, text=True, check=True, timeout=60,
+        ).stdout.strip()
+    try:
+        git("ls-files", "--error-unmatch", Path(__file__).name)  # not some other repository that happens to contain an installed copy
+        return {"methylseqnet_commit": git("rev-parse", "HEAD"), "methylseqnet_uncommitted_changes": str(bool(git("status", "--porcelain", "--", ".")))}
+    except (OSError, subprocess.SubprocessError):
+        return {"methylseqnet_commit": "unknown", "methylseqnet_uncommitted_changes": "unknown"}
 
 
 @dataclass
@@ -110,8 +134,12 @@ class AttributionConfig:
                 "conditioning state imputed from the sequence and do not depend on the given one."
             )
 
-    def provenance(self, model, model_checkpoint):
-        """How the attributions are computed, as HDF5 attributes for each attribution dataset."""
+    def provenance(self, model, model_checkpoint, run_details=None):
+        """
+        How the attributions are computed, as HDF5 attributes for each attribution dataset: these settings, the model's settings that change
+        the predictions, the code versions, and run_details (what only the caller knows, such as the input file and its transforms).
+        Values of run_details that are not numbers or strings are stored as JSON.
+        """
         def as_json(value):
             return json.dumps(value, default=repr, sort_keys=True)
         return {
@@ -125,6 +153,11 @@ class AttributionConfig:
             "target_definition": "sum over output bins of the group's tasks, each weighted by 1 / (number of the group's tasks of its cell type)",
             "true_conditioning_state_weight": float(model.true_conditioning_state_weight),
             "model_checkpoint": str(model_checkpoint),
+            **{name: getattr(model, name, "unknown") for name in MODEL_SETTINGS},
+            **code_version(),
+            "torch_version": str(torch.__version__),
+            "captum_version": str(captum.__version__),
+            **{name: value if isinstance(value, (bool, int, float, str)) else as_json(value) for name, value in (run_details or {}).items()},
         }
 
     def dataset_options(self, provenance=None):
@@ -184,10 +217,7 @@ def compute_batch_attributions(model, sequence, conditioning_state, dataset_key,
     try:
         baseline_sequence, baseline = config.baseline_transform(sequence, conditioning_state, torch.zeros(0), torch.zeros(0))[:2]
     except Exception as e:
-        raise ValueError(
-            f"baseline_transform {type(config.baseline_transform).__name__} failed on a batch of shape (batch, variants, ...): {e}. "
-            "Transforms that shuffle the sequence are not supported for whole-dataset attribution."
-        ) from e
+        raise ValueError(f"baseline_transform {type(config.baseline_transform).__name__} failed on a batch of shape (batch, variants, ...): {e}") from e
     if not torch.equal(baseline_sequence.to(sequence.device), sequence):
         raise ValueError(
             f"baseline_transform {type(config.baseline_transform).__name__} changed the sequence. Only the conditioning state is attributed, "
@@ -220,7 +250,7 @@ def compute_batch_attributions(model, sequence, conditioning_state, dataset_key,
                         **config.attribution_kwargs,
                     ).detach())
                 result = torch.stack(per_variant, dim=1).cpu()
-                largest = np.finfo(config.storage_dtype).max
+                largest = float(np.finfo(config.storage_dtype).max)  # as a numpy scalar, comparing would cast the other side to its dtype
                 if not torch.isfinite(result).all() or result.abs().max().item() > largest:
                     raise ValueError(
                         f"Attributions of group '{group_name}' are not finite or exceed what {np.dtype(config.storage_dtype).name} can store "
@@ -308,7 +338,7 @@ def find_peaks(
             selected_peaks_from_target(
                 target = predictions.mean(dim=1).squeeze(0).cpu().numpy(),
                 peak_threshold = peak_threshold,
-                min_peak_distance_bins = 128,
+                min_peak_distance_bins = min_peak_distance_bins,
             ),
             dtype=torch.long,
         )

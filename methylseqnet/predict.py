@@ -14,7 +14,7 @@ from typing import Type, Set
 from functools import partial
 import logging
 import sys
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import torch
 from torch import nn
@@ -35,7 +35,7 @@ from methylseqnet.datamodule import MethylSeqDataModule
 from methylseqnet.builders import SingleFastaHandler, MultiFileCpGHandler
 from methylseqnet.transforms import InsertSyntheticCpG
 from methylseqnet.hub import release_checkpoint_path, DEFAULT_REPO, DEFAULT_BASE, DEFAULT_VERSION
-from methylseqnet.attribution import AttributionConfig, compute_batch_attributions, locus_attributions, find_peaks, build_attribution_baselines
+from methylseqnet.attribution import AttributionConfig, describe_transform, compute_batch_attributions, locus_attributions, find_peaks, build_attribution_baselines
 
 # With several ranks, all but rank 0 wait at a barrier while rank 0 merges the ranks' prediction shards, so the process group's timeout
 # has to be far longer than any merge (the default is 30 minutes).
@@ -62,8 +62,18 @@ class Predictor:
             self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         else:
             self.device = torch.device(device)
-        self.model_checkpoint = (  # recorded with outputs that say how they were made, such as attributions
-            "model object passed directly" if isinstance(model, nn.Module) else "default pretrained model" if model is None else str(model))
+        if model is None:
+            model = release_checkpoint_path()  # the default release, as a path so that outputs can record which file was used
+        # recorded with outputs that say how they were made, such as attributions; the file's size and time are those at loading
+        self.model_checkpoint = "model object passed directly" if isinstance(model, nn.Module) else str(model)
+        self.model_checkpoint_details = {}
+        if not isinstance(model, nn.Module) and os.path.isfile(model):
+            stat = os.stat(model)
+            self.model_checkpoint_details = {
+                "model_checkpoint_bytes": stat.st_size,
+                "model_checkpoint_modified": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+            }
+        self.variable_input_length = remove_crop_for_variable_input_length and not isinstance(model, nn.Module)
         if isinstance(model, nn.Module):
             # Pre-loaded model
             self.model = model
@@ -71,10 +81,7 @@ class Predictor:
                 warnings.warn("Model provided directly as nn.Module; it may be unsafe to change crop settings so this will be skipped.")
         else:
             # Load from checkpoint
-            if model is None:
-                self.model = ConditionedSeqNN.from_pretrained(map_location=self.device)
-            else:
-                self.model = ConditionedSeqNN.load_from_checkpoint(model, map_location = self.device)
+            self.model = ConditionedSeqNN.load_from_checkpoint(model, map_location = self.device)
             if remove_crop_for_variable_input_length:
                 self.model.crop_off_output = 0
                 self.model.crop_off_conditioning_input = 0
@@ -137,6 +144,8 @@ class Predictor:
         state and save them in predictions.h5, one dataset per target group (see methylseqnet/attribution.py). It costs about
         n_steps forward and backward passes per target group and sample, and the conditioning state of all cell types is then in memory with
         gradients, so it needs a large GPU (about 21 GiB for 524 kb inputs with 42 cell types).
+        Multi-GPU prediction (gpus * num_nodes > 1) is not supported from a notebook, as for other multi-GPU Lightning use in this
+        package: run methylseqnet-predict instead.
         restrict_to_dataset_tasks (default False, all tasks of the dataset key as always): predict and save only the tasks
         that each dataset file describes in its own io_mappings, matched to those of its dataset key by (state_name,
         data_type), in the order of the file's tracks. Meant for files with a subset of a dataset key's tasks, e.g. one cell
@@ -167,9 +176,21 @@ class Predictor:
         )
         data_module.setup(stage="predict")
 
+        dataset_options = None
+        if attribution is not None:
+            (dataset_key, dataset_file), = dataset_path.items()
+            files = dataset_file if isinstance(dataset_file, (list, tuple)) else [dataset_file]
+            run_details = {
+                **self.model_checkpoint_details,
+                "variable_input_length": self.variable_input_length,
+                "dataset_key": dataset_key,
+                "dataset_files": [os.path.abspath(file) for file in files],
+                "restrict_to_dataset_tasks": restrict_to_dataset_tasks,
+                "loader_transforms": [describe_transform(t) for dataset in data_module.predict_dataset.datasets for t in getattr(dataset, "transforms", [])],
+            }
+            dataset_options = attribution.dataset_options(attribution.provenance(self.model, self.model_checkpoint, run_details))
         pred_writer = HDF5PredictionWriter(
-            output_dir=output_path, write_interval="batch", no_targets=no_targets,
-            dataset_options=None if attribution is None else attribution.dataset_options(attribution.provenance(self.model, self.model_checkpoint)),
+            output_dir=output_path, write_interval="batch", no_targets=no_targets, dataset_options=dataset_options,
         )
 
         strategy = "auto"
@@ -495,7 +516,7 @@ def main():
     parser.add_argument("--center-methyl-frac", type=float, default=0.05, help="Fraction of CpGs methylated in the center window.")
     parser.add_argument("--input-attribution", choices=["conditioning_state", "sequence"], default=None, help="Also compute attributions of the predictions to this input and save them in predictions.h5. Only conditioning_state is supported; sequence is rejected until it has been implemented and tested. Needs a large GPU and about --attribution-n-steps forward+backward passes per data type per sample.")
     parser.add_argument("--attribution-targets", choices=["data_type", "all"], default=None, help="With --input-attribution, what to attribute: one group per data type (default), or one group of all the tasks.")
-    parser.add_argument("--attribution-n-steps", type=int, default=None, help="With --input-attribution, integrated gradients steps (default 10). 5 is too few for the attributions to add up to the change in the prediction (about 100%% off in a test on one sample); 10 is within a few percent, 20 within 1%%.")
+    parser.add_argument("--attribution-n-steps", type=int, default=None, help="With --input-attribution, integrated gradients steps (default 10).")
     parser.add_argument("--gpus", type=int, default=1, help="Number of GPUs to use per node")
     parser.add_argument("--num-nodes", type=int, default=1, help="Number of nodes (launch under srun with one task per GPU when >1)")
     parser.add_argument("--num-workers", type=int, default=8, help="Number of data loader workers")
