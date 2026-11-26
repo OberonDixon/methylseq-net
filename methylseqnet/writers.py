@@ -567,16 +567,33 @@ def _shard_path(output_dir, rank):
     return os.path.join(output_dir, SHARD_DIRNAME, f"predictions.rank{rank:03d}.h5")
 
 
-def _create_growing_dataset(f, key, per_row_shape, source_dtype):
+def _create_growing_dataset(f, key, per_row_shape, source_dtype, chunks=True, compression=None, compression_opts=None):
     """
-    Create a dataset the way the prediction writer always has: zero rows, unlimited along axis 0, auto-chunked.
-    Shared between the writer and the shard merge so the merged file has the same layout as a directly written one.
+    Create a dataset the way the prediction writer always has: zero rows, unlimited along axis 0, auto-chunked and
+    uncompressed unless told otherwise. Shared between the writer and the shard merge so the merged file has the same
+    layout as a directly written one.
     """
+    source_dtype = None if source_dtype is None else np.dtype(source_dtype)
     string_info = h5py.check_string_dtype(source_dtype) if source_dtype is not None else None
     if string_info is not None:
-        return f.create_dataset(key, shape=(0,), maxshape=(None,), dtype=h5py.string_dtype(encoding=string_info.encoding), chunks=True)
+        return f.create_dataset(key, shape=(0,), maxshape=(None,), dtype=h5py.string_dtype(encoding=string_info.encoding), chunks=chunks, compression=compression, compression_opts=compression_opts)
     dtype = np.dtype("f4") if source_dtype is None else source_dtype  # f4 is what h5py defaulted to before this was explicit
-    return f.create_dataset(key, shape=(0, *per_row_shape), maxshape=(None, *per_row_shape), chunks=True, dtype=dtype)
+    return f.create_dataset(key, shape=(0, *per_row_shape), maxshape=(None, *per_row_shape), chunks=chunks, dtype=dtype, compression=compression, compression_opts=compression_opts)
+
+
+def _can_copy_chunks(datasets):
+    """
+    Can rows be copied between these datasets as stored chunks, without decompressing them? That needs numeric data with exactly one chunk
+    per row and the same filters everywhere (as the writer makes the large per-sample datasets, such as attributions).
+    """
+    first = datasets[0]
+    if first.dtype.kind not in "fiub" or first.chunks != (1, *first.shape[1:]):
+        return False
+    return all(
+        d.chunks == first.chunks and d.compression == first.compression and d.compression_opts == first.compression_opts
+        and not d.shuffle and not d.fletcher32 and d.scaleoffset is None
+        for d in datasets
+    )
 
 
 def merge_prediction_shards(shard_paths, output_path, delete_shards=True, max_block_bytes=1 << 30):
@@ -590,7 +607,8 @@ def merge_prediction_shards(shard_paths, output_path, delete_shards=True, max_bl
     that died, a duplicated sample) raises and leaves the shards in place.
 
     The merge is written to a temporary file and moved into place, so output_path is never left half-written.
-    Rows are copied in blocks of at most max_block_bytes per dataset, so memory stays bounded.
+    Datasets with one chunk per row are copied chunk by chunk as stored, without decompressing and recompressing them, which for large
+    compressed datasets is many times faster; other datasets are copied in blocks of at most max_block_bytes. Either way memory stays bounded.
     """
     shard_paths = list(shard_paths)
     if len(shard_paths) == 0:
@@ -629,8 +647,21 @@ def merge_prediction_shards(shard_paths, output_path, delete_shards=True, max_bl
             with h5py.File(tmp_path, "w") as out:
                 for key in keys:
                     template = shards[0][key]
-                    dataset = _create_growing_dataset(out, key, template.shape[1:], template.dtype)
+                    dataset = _create_growing_dataset(
+                        out, key, template.shape[1:], template.dtype,
+                        chunks=template.chunks, compression=template.compression, compression_opts=template.compression_opts,
+                    )
+                    for attr_name, attr_value in template.attrs.items():
+                        dataset.attrs[attr_name] = attr_value
                     dataset.resize(n_total, axis=0)
+                    sources = [shard[key] for shard in shards]
+                    if _can_copy_chunks(sources):
+                        rest = (0,) * (template.ndim - 1)
+                        for row in range(n_total):
+                            source = sources[source_shard[row]]
+                            filter_mask, stored = source.id.read_direct_chunk((int(source_row[row]), *rest))
+                            dataset.id.write_direct_chunk((row, *rest), stored, filter_mask)
+                        continue
                     row_bytes = max(1, int(np.prod(template.shape[1:], dtype=np.int64)) * template.dtype.itemsize)
                     block_rows = max(1, max_block_bytes // row_bytes)
                     for start in range(0, n_total, block_rows):
@@ -666,7 +697,16 @@ class BaseHDF5Writer(ABC):
         self,
         output_dir=None,
         no_targets=False,
+        dataset_options=None,
     ):
+        """
+        dataset_options: optional {key prefix: options} for datasets that need more than the default layout (float32,
+            auto-chunked, uncompressed), such as large attribution tensors. A prediction key uses the options of the first
+            prefix it starts with. Options: 'dtype' (stored dtype; values are cast on write), 'compression' (and optionally
+            'compression_opts'), 'per_sample_chunks' (True: one chunk per sample, as in the preprocessed datasets), and 'attrs' (HDF5
+            attributes to put on the dataset, e.g. how it was computed).
+        """
+        self.dataset_options = dict(dataset_options or {})
         self.file_handles = {}
         self.pred_counter = 0
         if output_dir is None:
@@ -709,7 +749,9 @@ class BaseHDF5Writer(ABC):
                 if key == "specifier":
                     _create_growing_dataset(self.file_handles[path], "specifier", (), h5py.string_dtype(encoding="utf-8"))
                 else:
-                    _create_growing_dataset(self.file_handles[path], key, value.shape[1:], None)
+                    dataset = _create_growing_dataset(self.file_handles[path], key, value.shape[1:], **self._layout_for(key, value.shape[1:]))
+                    for attr_name, attr_value in self._options_for(key).get("attrs", {}).items():
+                        dataset.attrs[attr_name] = attr_value
             if not self.no_targets:
                 _create_growing_dataset(self.file_handles[path], "tracks", targets_shape, None)
             _create_growing_dataset(self.file_handles[path], "indices", (), np.dtype("i8"))
@@ -743,6 +785,20 @@ class BaseHDF5Writer(ABC):
         f["indices"][rows] = batch_indices
         self._wrote_any = True
 
+    def _options_for(self, key):
+        """The dataset_options of the first prefix this prediction key starts with, or {}."""
+        return next((options for prefix, options in self.dataset_options.items() if key.startswith(prefix)), {})
+
+    def _layout_for(self, key, per_row_shape):
+        """Keyword arguments for _create_growing_dataset for this prediction key."""
+        options = self._options_for(key)
+        return dict(
+            source_dtype=options.get("dtype"),
+            chunks=(1, *per_row_shape) if options.get("per_sample_chunks") else True,
+            compression=options.get("compression"),
+            compression_opts=options.get("compression_opts"),
+        )
+
     def __del__(self):
         self._close_all()
         if hasattr(self, '_temp_dir_obj') and self._temp_dir_obj:
@@ -767,9 +823,10 @@ class HDF5PredictionWriter(BasePredictionWriter, BaseHDF5Writer):
         write_interval="batch",
         no_targets=False,
         keep_shards=False,
+        dataset_options=None,
     ):
         BasePredictionWriter.__init__(self,write_interval)
-        BaseHDF5Writer.__init__(self,output_dir=output_dir,no_targets=no_targets,)
+        BaseHDF5Writer.__init__(self,output_dir=output_dir,no_targets=no_targets,dataset_options=dataset_options)
         self.keep_shards = keep_shards
 
     def write_on_batch_end(self, train, pl_module, prediction, batch_indices, batch, batch_idx, dataloader_idx):
@@ -780,7 +837,10 @@ class HDF5PredictionWriter(BasePredictionWriter, BaseHDF5Writer):
         if train.world_size <= 1:
             return
         # Multiple ranks, each wrote a shard. Rank 0 merges them into predictions.h5 once every rank has finished
-        # writing, and no rank returns before the merged file exists.
+        # writing, and no rank returns before the merged file exists. The other ranks wait for the merge at a barrier,
+        # so the process group's timeout must be longer than the merge (Predictor.predict_dataset sets a long one;
+        # the default of 30 minutes would end a long merge). If a merge is cut short the shards are still there, and
+        # merge_prediction_shards can be run on them afterwards.
         rank = train.global_rank
         if not self._wrote_any:
             # this rank had no batches, so make sure a shard left by an earlier run cannot be mistaken for its output

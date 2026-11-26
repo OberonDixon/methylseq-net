@@ -241,6 +241,7 @@ def _assert_h5_identical(path_a, path_b):
             assert a[key].chunks == b[key].chunks, key
             assert a[key].maxshape == b[key].maxshape, key
             assert a[key].compression == b[key].compression, key
+            assert dict(a[key].attrs) == dict(b[key].attrs), key
             assert np.array_equal(a[key][:], b[key][:]), key
 
 
@@ -347,3 +348,68 @@ def test_single_rank_writes_no_shards(tmp_path):
     _run_single(str(tmp_path), _make_samples(3))
     assert (tmp_path / "predictions.h5").exists()
     assert not (tmp_path / "_shards").exists()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Per-key dataset options (large optional outputs such as attributions): dtype, compression, per-sample chunks
+# ---------------------------------------------------------------------------------------------------------------
+
+ATTRIBUTION_OPTIONS = {"attribution_": {"dtype": np.float16, "compression": "lzf", "per_sample_chunks": True, "attrs": {"attribution_method": "IG"}}}
+
+
+def _make_samples_with_attributions(n_samples, seed=0):
+    samples = _make_samples(n_samples, seed)
+    rng = np.random.default_rng(seed + 1)
+    attribution = rng.standard_normal((n_samples, 1, 3, 3, 40)).astype(np.float32) * (rng.random((n_samples, 1, 3, 3, 40)) < 0.1)  # sparse, like CpG-only attributions
+    samples["attribution_conditioning_state_ATAC-seq"] = torch.tensor(attribution)
+    return samples
+
+
+def _write_rank_with_attributions(writer, train, pl_module, samples, indices):
+    for batch_number, i in enumerate(indices):
+        prediction = {
+            "predictions": samples["predictions"][[i]],
+            "supp_rep": samples["supp_rep"][[i]],
+            "attribution_conditioning_state_ATAC-seq": samples["attribution_conditioning_state_ATAC-seq"][[i]],
+            "specifier": [samples["specifier"][i]],
+        }
+        writer.write_on_batch_end(train, pl_module, prediction, [i], {"target": samples["target"][[i]]}, batch_number, 0)
+
+
+def test_dataset_options_layout_single_rank(tmp_path):
+    samples = _make_samples_with_attributions(5)
+    writer = HDF5PredictionWriter(output_dir=str(tmp_path), dataset_options=ATTRIBUTION_OPTIONS)
+    train, pl_module = _train_mock(0, 1, []), _pl_module_mock()
+    _write_rank_with_attributions(writer, train, pl_module, samples, range(5))
+    writer.on_predict_end(train, pl_module)
+    with h5py.File(tmp_path / "predictions.h5", "r") as f:
+        attribution = f["attribution_conditioning_state_ATAC-seq"]
+        assert attribution.dtype == np.float16 and attribution.compression == "lzf" and attribution.chunks == (1, 1, 3, 3, 40)
+        assert attribution.shape == (5, 1, 3, 3, 40) and attribution.maxshape == (None, 1, 3, 3, 40)
+        assert dict(attribution.attrs) == {"attribution_method": "IG"} and dict(f["predictions"].attrs) == {}
+        np.testing.assert_array_equal(attribution[:], samples["attribution_conditioning_state_ATAC-seq"].numpy().astype(np.float16))
+        # keys outside the options keep the default layout
+        for key in ("predictions", "supp_rep", "tracks"):
+            assert f[key].dtype == np.float32 and f[key].compression is None
+
+
+@pytest.mark.parametrize("indices_per_rank", [[[0, 2, 4], [1, 3]], [[4, 0], [2], [3, 1]]])
+def test_dataset_options_survive_the_shard_merge(tmp_path, indices_per_rank):
+    samples = _make_samples_with_attributions(5)
+    # single-rank reference
+    writer = HDF5PredictionWriter(output_dir=str(tmp_path / "single"), dataset_options=ATTRIBUTION_OPTIONS)
+    train, pl_module = _train_mock(0, 1, []), _pl_module_mock()
+    _write_rank_with_attributions(writer, train, pl_module, samples, range(5))
+    writer.on_predict_end(train, pl_module)
+    # the same samples through ranks and the merge
+    world_size, barriers = len(indices_per_rank), []
+    writers = [HDF5PredictionWriter(output_dir=str(tmp_path / "multi"), dataset_options=ATTRIBUTION_OPTIONS) for _ in range(world_size)]
+    trains = [_train_mock(r, world_size, barriers) for r in range(world_size)]
+    for r in range(world_size):
+        _write_rank_with_attributions(writers[r], trains[r], pl_module, samples, indices_per_rank[r])
+    for r in reversed(range(world_size)):
+        writers[r].on_predict_end(trains[r], pl_module)
+    _assert_h5_identical(tmp_path / "single" / "predictions.h5", tmp_path / "multi" / "predictions.h5")
+    with h5py.File(tmp_path / "multi" / "predictions.h5", "r") as f:
+        attribution = f["attribution_conditioning_state_ATAC-seq"]
+        assert attribution.dtype == np.float16 and attribution.compression == "lzf" and attribution.chunks == (1, 1, 3, 3, 40)

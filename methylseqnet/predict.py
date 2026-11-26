@@ -13,6 +13,8 @@ import warnings
 from typing import Type, Set
 from functools import partial
 import logging
+import sys
+from datetime import timedelta
 
 import torch
 from torch import nn
@@ -22,6 +24,7 @@ import pandas as pd
 import h5py
 from captum.attr import Attribution, IntegratedGradients
 from lightning import Trainer
+from lightning.pytorch.strategies import DDPStrategy
 
 from methylseqnet.model import ConditionedSeqNN, resolve_local_checkpoint
 from methylseqnet.encoding import one_hot_encode_dna
@@ -33,6 +36,12 @@ from methylseqnet.builders import SingleFastaHandler, MultiFileCpGHandler
 from methylseqnet.transforms import LoaderTransform, DinucShuffleSyntheticCpG, InsertSyntheticCpG
 from methylseqnet.peaks import selected_peaks_from_target
 from methylseqnet.hub import release_checkpoint_path, DEFAULT_REPO, DEFAULT_BASE, DEFAULT_VERSION
+from methylseqnet.attribution import AttributionConfig
+
+# With several ranks, all but rank 0 wait at a barrier while rank 0 merges the ranks' prediction shards, so the process group's timeout
+# has to be far longer than any merge (the default is 30 minutes).
+MULTI_RANK_TIMEOUT = timedelta(hours=24)
+
 
 class Predictor:
     def __init__(
@@ -54,6 +63,8 @@ class Predictor:
             self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         else:
             self.device = torch.device(device)
+        self.model_checkpoint = (  # recorded with outputs that say how they were made, such as attributions
+            "model object passed directly" if isinstance(model, nn.Module) else "default pretrained model" if model is None else str(model))
         if isinstance(model, nn.Module):
             # Pre-loaded model
             self.model = model
@@ -119,9 +130,14 @@ class Predictor:
         num_workers: int = 4,
         no_targets: bool = False,
         restrict_to_dataset_tasks: bool = False,
+        attribution: AttributionConfig | None = None,
         **kwargs,
     ):
         """
+        attribution (default None, none): an AttributionConfig makes the run also compute attributions of the predictions to the conditioning
+        state and save them in predictions.h5, one dataset per target group (see methylseqnet/attribution.py). It costs about
+        n_steps forward and backward passes per target group and sample, and the conditioning state of all cell types is then in memory with
+        gradients, so it needs a large GPU (about 21 GiB for 524 kb inputs with 42 cell types).
         restrict_to_dataset_tasks (default False, all tasks of the dataset key as always): predict and save only the tasks
         that each dataset file describes in its own io_mappings, matched to those of its dataset key by (state_name,
         data_type), in the order of the file's tracks. Meant for files with a subset of a dataset key's tasks, e.g. one cell
@@ -140,6 +156,11 @@ class Predictor:
                     self.model.add_dataset_view(view_key, base_key, dataset_io_mappings_df)
                 views[view_key] = dataset_file
             dataset_path = views
+        if attribution is not None:
+            attribution.validate()
+            attribution.check_model(self.model)
+            if not isinstance(dataset_path, dict) or len(dataset_path) != 1 or "all" in dataset_path:
+                raise ValueError("Attribution needs dataset_path as {dataset_key: file} with one dataset key of the model other than 'all'.")
         data_module = MethylSeqDataModule(
             predict_dataset_file = dataset_path,
             batch_size = 1,
@@ -147,22 +168,35 @@ class Predictor:
         )
         data_module.setup(stage="predict")
 
-        pred_writer = HDF5PredictionWriter(output_dir=output_path, write_interval="batch", no_targets=no_targets)
+        pred_writer = HDF5PredictionWriter(
+            output_dir=output_path, write_interval="batch", no_targets=no_targets,
+            dataset_options=None if attribution is None else attribution.dataset_options(attribution.provenance(self.model, self.model_checkpoint)),
+        )
+
+        strategy = "auto"
+        if gpus * num_nodes != 1:
+            interactive = hasattr(sys, "ps1") or "ipykernel" in sys.modules  # notebooks cannot start the ranks as new processes
+            strategy = DDPStrategy(timeout=MULTI_RANK_TIMEOUT, **({"start_method": "fork"} if interactive else {}))
 
         train = Trainer(
             accelerator="auto",
             devices=gpus,
             num_nodes=num_nodes,
-            strategy="auto",
+            strategy=strategy,
             callbacks=[pred_writer],
             logger=False,
+            inference_mode=attribution is None,  # attributions need gradients, which inference mode does not allow
         )
 
-        train.predict(
-            model=self.model,
-            dataloaders=data_module,
-            return_predictions=False,
-        )
+        self.model.predict_attribution_config = attribution
+        try:
+            train.predict(
+                model=self.model,
+                dataloaders=data_module,
+                return_predictions=False,
+            )
+        finally:
+            self.model.predict_attribution_config = None
 
     def predict_locus(
         self,
@@ -520,6 +554,7 @@ class Predictor:
         return _Wrapper(self.model).eval()
 
     def _restore_model_state(self):
+        self.model.predict_attribution_config = None
         self.model.supplemental_predict_outputs = self.supplemental_predict_outputs_at_load_time
         self.model.true_conditioning_state_weight = self.true_conditioning_state_weight_at_load_time
 
@@ -564,6 +599,9 @@ def main():
     parser.add_argument("--crop-off-output", type=int, default=None, help="If set, override the model's crop_off_output for prediction: output bins removed from each side. Cannot be combined with --variable-input-length.")
     parser.add_argument("--crop-off-conditioning-input", type=int, default=None, help="If set, override the model's crop_off_conditioning_input for prediction: bp removed from each side of the conditioning input. Cannot be combined with --variable-input-length.")
     parser.add_argument("--center-methyl-frac", type=float, default=0.05, help="Fraction of CpGs methylated in the center window.")
+    parser.add_argument("--input-attribution", choices=["conditioning_state", "sequence"], default=None, help="Also compute attributions of the predictions to this input and save them in predictions.h5. Only conditioning_state is supported; sequence is rejected until it has been implemented and tested. Needs a large GPU and about --attribution-n-steps forward+backward passes per data type per sample.")
+    parser.add_argument("--attribution-targets", choices=["data_type", "all"], default=None, help="With --input-attribution, what to attribute: one group per data type (default), or one group of all the tasks.")
+    parser.add_argument("--attribution-n-steps", type=int, default=None, help="With --input-attribution, integrated gradients steps (default 10). 5 is too few for the attributions to add up to the change in the prediction (about 100%% off in a test on one sample); 10 is within a few percent, 20 within 1%%.")
     parser.add_argument("--gpus", type=int, default=1, help="Number of GPUs to use per node")
     parser.add_argument("--num-nodes", type=int, default=1, help="Number of nodes (launch under srun with one task per GPU when >1)")
     parser.add_argument("--num-workers", type=int, default=8, help="Number of data loader workers")
@@ -572,6 +610,19 @@ def main():
 
     if len(args.dataset_keys) != len(args.dataset_files):
         parser.error(f"--dataset-keys ({len(args.dataset_keys)}) and --dataset-files ({len(args.dataset_files)}) must have the same number of arguments")
+
+    attribution = None
+    if args.input_attribution is None:
+        if args.attribution_targets is not None or args.attribution_n_steps is not None:
+            parser.error("--attribution-targets and --attribution-n-steps need --input-attribution")
+    else:
+        settings = {} if args.attribution_targets is None else {"targets": args.attribution_targets}
+        if args.attribution_n_steps is not None:
+            settings["attribution_kwargs"] = {"n_steps": args.attribution_n_steps}
+        try:
+            attribution = AttributionConfig(inputs=args.input_attribution, **settings)
+        except (NotImplementedError, ValueError) as e:
+            parser.error(str(e))
 
     if args.variable_input_length and (args.crop_off_output is not None or args.crop_off_conditioning_input is not None):
         parser.error("--crop-off-output / --crop-off-conditioning-input cannot be combined with --variable-input-length")
@@ -649,6 +700,7 @@ def main():
             num_workers = args.num_workers,
             no_targets = args.no_targets,
             restrict_to_dataset_tasks = args.restrict_to_dataset_tasks,
+            attribution = attribution,
             transforms = transforms,
         )
 
