@@ -33,10 +33,9 @@ from methylseqnet.writers import HDF5PredictionWriter
 from methylseqnet.readers import load_track, load_total_counts
 from methylseqnet.datamodule import MethylSeqDataModule
 from methylseqnet.builders import SingleFastaHandler, MultiFileCpGHandler
-from methylseqnet.transforms import LoaderTransform, DinucShuffleSyntheticCpG, InsertSyntheticCpG
-from methylseqnet.peaks import selected_peaks_from_target
+from methylseqnet.transforms import InsertSyntheticCpG
 from methylseqnet.hub import release_checkpoint_path, DEFAULT_REPO, DEFAULT_BASE, DEFAULT_VERSION
-from methylseqnet.attribution import AttributionConfig
+from methylseqnet.attribution import AttributionConfig, compute_batch_attributions, locus_attributions, find_peaks, build_attribution_baselines
 
 # With several ranks, all but rank 0 wait at a barrier while rank 0 merges the ranks' prediction shards, so the process group's timeout
 # has to be far longer than any merge (the default is 30 minutes).
@@ -188,7 +187,7 @@ class Predictor:
             inference_mode=attribution is None,  # attributions need gradients, which inference mode does not allow
         )
 
-        self.model.predict_attribution_config = attribution
+        self.model.predict_extra_outputs = None if attribution is None else partial(compute_batch_attributions, config=attribution)
         try:
             train.predict(
                 model=self.model,
@@ -196,7 +195,7 @@ class Predictor:
                 return_predictions=False,
             )
         finally:
-            self.model.predict_attribution_config = None
+            self.model.predict_extra_outputs = None
 
     def predict_locus(
         self,
@@ -347,11 +346,11 @@ class Predictor:
         }
         self.model.hooked_supplemental_outputs.clear()
         if capture_attributions:
-            peak_positions, peak_weights = self._find_peaks(
+            peak_positions, peak_weights = find_peaks(
                 predictions=output,
                 **attribution_peak_kwargs,
             )
-            sequence_baselines, conditioning_baselines = self._build_attribution_baselines(
+            sequence_baselines, conditioning_baselines = build_attribution_baselines(
                 sequence=sequence_tensor,
                 conditioning_state=methylation_tensor,
                 **attribution_baseline_kwargs,
@@ -430,131 +429,26 @@ class Predictor:
 
     def compute_attributions(
         self,
-        sequence: torch.Tensor,           # (B, C, L)
-        conditioning_state: torch.Tensor, # (B, states, C, L)
-        sequence_baselines: list[torch.Tensor], # list of (B, C, L) tensors
-        conditioning_baselines: list[torch.Tensor], # list of (B, states, C, L) tensors
-        channel_subset: Set[int] | list[int] | None, # if not None, subset of output channels to attribute over (e.g., {0,2} to attribute over channels 0 and 2 and ignore channel 1)
-        positions: torch.Tensor | None = None,  # (n_positions,) — integer indices, indexes L
-        weights: torch.Tensor | None = None,    # (n_positions,) — same length as positions
+        sequence: torch.Tensor,
+        conditioning_state: torch.Tensor,
+        sequence_baselines: list[torch.Tensor],
+        conditioning_baselines: list[torch.Tensor],
+        channel_subset: Set[int] | list[int] | None,
+        positions: torch.Tensor | None = None,
+        weights: torch.Tensor | None = None,
         attribution_class: Type[Attribution] = IntegratedGradients,
         attribution_constructor_kwargs: dict = {},
         attribution_kwargs: dict = {},
-    ) -> dict[str, np.ndarray]:
-        """
-        Returns dict with 'sequence_attributions'      (B, C, L)
-                    and 'conditioning_state_attributions' (B, states, C, L)
-        """
-        if weights is not None and sum(weights) == 0:
-            warnings.warn("All attribution weights are zero, skipping attribution computation and returning zero attributions.")
-            return {
-                'sequence_attributions': torch.zeros_like(sequence).detach().cpu(),
-                'conditioning_state_attributions': torch.zeros_like(conditioning_state).detach().cpu(),
-            }           
-        
-        if len(sequence_baselines) == 0 or len(conditioning_baselines) == 0:
-            raise ValueError("Attribution baselines must be provided for both sequence and conditioning state.")
-
-        sequence = sequence.requires_grad_(True)
-        conditioning_state = conditioning_state.requires_grad_(True)
-
-        saved_supplemental = self.model.supplemental_predict_outputs
-        self.model.supplemental_predict_outputs = set()
-        try:
-            wrapper = self._make_attribution_wrapper(channel_subset, positions, weights)
-            dl = attribution_class(wrapper,**attribution_constructor_kwargs)
-            all_seq_attrs = []
-            all_cond_attrs = []
-            for sequence_baseline, conditioning_baseline in zip(sequence_baselines, conditioning_baselines):
-                seq_attr, cond_attr = dl.attribute(
-                    inputs=(sequence, conditioning_state),
-                    baselines=(sequence_baseline, conditioning_baseline),
-                    **attribution_kwargs,
-                )
-                all_seq_attrs.append(seq_attr.detach().cpu())
-                all_cond_attrs.append(cond_attr.detach().cpu())
-            seq_attr = torch.stack(all_seq_attrs).mean(0)
-            cond_attr = torch.stack(all_cond_attrs).mean(0)
-        finally:
-            self.model.supplemental_predict_outputs = saved_supplemental
-
-        return {
-            'sequence_attributions': seq_attr,
-            'conditioning_state_attributions': cond_attr,
-        }
-
-    def _find_peaks(
-        self,
-        predictions,
-        peak_threshold: float | None,
-        min_peak_distance_bins: int = 128,
-        weight_peaks_by_magnitude: bool = False,
-    ):
-        if peak_threshold is None:
-            peak_positions = torch.arange(predictions.shape[-1], dtype=torch.int)
-        else:
-            peak_positions = torch.tensor(
-                selected_peaks_from_target(
-                    target = predictions.mean(dim=1).squeeze(0).cpu().numpy(),
-                    peak_threshold = peak_threshold,
-                    min_peak_distance_bins = 128,
-                ),
-                dtype=torch.long,
-            )
-        if weight_peaks_by_magnitude:
-            peak_weights = predictions.mean(dim=1).squeeze(0)[peak_positions]
-        else:
-            peak_weights = torch.ones_like(peak_positions, dtype=torch.float32)
-        return peak_positions, peak_weights     
-    
-    def _build_attribution_baselines(
-        self,
-        sequence: torch.Tensor,           # (B, C, L)
-        conditioning_state: torch.Tensor, # (B, states, C, L)
-        attribution_baselines_per_sample: int = 1,
-        attribution_baseline_transform: LoaderTransform | None = None
-    ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
-        if attribution_baseline_transform is not None:
-            baseline_transform = attribution_baseline_transform
-        else:
-            baseline_transform = DinucShuffleSyntheticCpG(
-                cpg_frac = 0.95,
-            )
-        sequence_baselines, conditioning_baselines = zip(*[
-            baseline_transform(sequence, conditioning_state, torch.zeros(0), torch.zeros(0))[:2]
-            for _ in range(attribution_baselines_per_sample)
-        ])
-        return sequence_baselines, conditioning_baselines
-
-    def _make_attribution_wrapper(
-        self,
-        channel_subset: Set[int] | None = None,
-        positions: torch.Tensor | None = None,  # (n_positions,) — integer indices
-        weights: torch.Tensor | None = None,    # (n_positions,) — same length as positions
-    ) -> nn.Module:
-        model = self.model
-
-        class _Wrapper(nn.Module):
-            def __init__(self, model):
-                super().__init__()
-                self.model = model
-            def forward(self, sequence, conditioning_state):
-                preds = model(sequence, conditioning_state)
-                if channel_subset is not None:
-                    track = preds[:, channel_subset, :].mean(dim=1)  # (B, L)
-                else:
-                    track = preds.mean(dim=1)  # (B, L)
-                if positions is not None:
-                    track = track[:, positions]  # (B, n_positions)
-                if weights is not None:
-                    # weights should be (n_positions,), broadcasts to (B, n_positions)
-                    return (track * weights).sum(dim=-1)  # (B,)
-                return track.sum(dim=-1)  # (B,)
-        
-        return _Wrapper(self.model).eval()
+    ) -> dict[str, torch.Tensor]:
+        """Attributions of this predictor's model: see methylseqnet.attribution.locus_attributions."""
+        return locus_attributions(
+            self.model, sequence, conditioning_state, sequence_baselines, conditioning_baselines, channel_subset,
+            positions=positions, weights=weights, attribution_class=attribution_class,
+            attribution_constructor_kwargs=attribution_constructor_kwargs, attribution_kwargs=attribution_kwargs,
+        )
 
     def _restore_model_state(self):
-        self.model.predict_attribution_config = None
+        self.model.predict_extra_outputs = None
         self.model.supplemental_predict_outputs = self.supplemental_predict_outputs_at_load_time
         self.model.true_conditioning_state_weight = self.true_conditioning_state_weight_at_load_time
 

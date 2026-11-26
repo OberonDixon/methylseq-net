@@ -20,7 +20,6 @@ import pandas as pd
 from io import StringIO
 from pathlib import Path
 
-from methylseqnet.attribution import compute_batch_attributions
 from methylseqnet.layers import ActivationCapture
 from methylseqnet.losses import MaskedLoss, PoissonLoss, LogL1Loss, BCELoss, OrthogonalityLoss, MSELoss
 from methylseqnet.pretrained import basenji2_pytorch, borzoi_pytorch, alphagenome_pytorch
@@ -205,7 +204,7 @@ class ConditionedSeqNN(L.LightningModule):
         self.start_epoch = 0
 
         self.supplemental_predict_outputs = supplemental_predict_outputs
-        self.predict_attribution_config = None  # an AttributionConfig makes predict_step also return attributions (set by Predictor.predict_dataset)
+        self.predict_extra_outputs = None  # optional callable (model, sequence, conditioning_state, dataset_key) -> entries to add to predict_step's output
         if 'cpg_density' in self.supplemental_predict_outputs:
             warnings.warn("CpG density supplemental output is hardcoded to 128bp bins with no cropping.")
         self.hooked_supplemental_outputs = {}
@@ -272,11 +271,9 @@ class ConditionedSeqNN(L.LightningModule):
             **self.hooked_supplemental_outputs,
         }
         self.hooked_supplemental_outputs.clear()
-        attribution_config = getattr(self, 'predict_attribution_config', None)
-        if attribution_config is not None:
-            prediction_dict.update(
-                compute_batch_attributions(self, sequence_all_variants, conditioning_state_all_variants, dataset_key, attribution_config)
-            )
+        extra_outputs = getattr(self, 'predict_extra_outputs', None)
+        if extra_outputs is not None:
+            prediction_dict.update(extra_outputs(self, sequence_all_variants, conditioning_state_all_variants, dataset_key))
         return prediction_dict
     
     def _shared_step(self, batch, batch_idx, log_descriptor):

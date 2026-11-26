@@ -1,6 +1,10 @@
 """
-Attributions of the model's predictions to its inputs for whole-dataset prediction (Predictor.predict_dataset / methylseqnet-predict),
-saved in predictions.h5 next to the predictions.
+Attributions of the model's predictions to its inputs. There are two paths:
+    whole-dataset prediction (Predictor.predict_dataset / methylseqnet-predict): AttributionConfig and compute_batch_attributions
+    single loci (Predictor.predict_locus / predict_from_tensors): find_peaks, build_attribution_baselines and locus_attributions,
+        which attribute to both the sequence and the conditioning state
+
+Whole-dataset prediction saves its attributions in predictions.h5 next to the predictions. The rest of this description is about that path.
 
 Only attribution to the conditioning state (the methylation input) is supported. Each cell type's outputs depend only on its own
 conditioning state (ConditionedSeqNN encodes and applies each state separately and keeps only that cell type's channels), so one backward
@@ -19,13 +23,16 @@ Each group is saved as one dataset with the shape, dtype and compression of the 
 import json
 import math
 from dataclasses import dataclass, field
-from typing import Any, Type
+from typing import Any, Type, Set
+import warnings
 
 import numpy as np
 import torch
+from torch import nn
 from captum.attr import Attribution, IntegratedGradients
 
-from methylseqnet.transforms import InsertSyntheticCpG, LoaderTransform
+from methylseqnet.peaks import selected_peaks_from_target
+from methylseqnet.transforms import InsertSyntheticCpG, LoaderTransform, DinucShuffleSyntheticCpG
 
 SUPPORTED_INPUTS = ("conditioning_state",)
 TARGET_MODES = ("data_type", "all")
@@ -227,3 +234,130 @@ def compute_batch_attributions(model, sequence, conditioning_state, dataset_key,
         model.hooked_supplemental_outputs.clear()
         model.hooked_activations.clear()
     return results
+
+
+##############################################################################################################################
+# Single-locus attributions (Predictor.predict_from_tensors)
+##############################################################################################################################
+
+def locus_attributions(
+    model,
+    sequence: torch.Tensor,           # (B, C, L)
+    conditioning_state: torch.Tensor, # (B, states, C, L)
+    sequence_baselines: list[torch.Tensor], # list of (B, C, L) tensors
+    conditioning_baselines: list[torch.Tensor], # list of (B, states, C, L) tensors
+    channel_subset: Set[int] | list[int] | None, # if not None, subset of output channels to attribute over (e.g., {0,2} to attribute over channels 0 and 2 and ignore channel 1)
+    positions: torch.Tensor | None = None,  # (n_positions,) — integer indices, indexes L
+    weights: torch.Tensor | None = None,    # (n_positions,) — same length as positions
+    attribution_class: Type[Attribution] = IntegratedGradients,
+    attribution_constructor_kwargs: dict = {},
+    attribution_kwargs: dict = {},
+) -> dict[str, torch.Tensor]:
+    """
+    Returns dict with 'sequence_attributions'      (B, C, L)
+                and 'conditioning_state_attributions' (B, states, C, L)
+    """
+    if weights is not None and sum(weights) == 0:
+        warnings.warn("All attribution weights are zero, skipping attribution computation and returning zero attributions.")
+        return {
+            'sequence_attributions': torch.zeros_like(sequence).detach().cpu(),
+            'conditioning_state_attributions': torch.zeros_like(conditioning_state).detach().cpu(),
+        }           
+
+    if len(sequence_baselines) == 0 or len(conditioning_baselines) == 0:
+        raise ValueError("Attribution baselines must be provided for both sequence and conditioning state.")
+
+    sequence = sequence.requires_grad_(True)
+    conditioning_state = conditioning_state.requires_grad_(True)
+
+    saved_supplemental = model.supplemental_predict_outputs
+    model.supplemental_predict_outputs = set()
+    try:
+        wrapper = make_attribution_wrapper(model, channel_subset, positions, weights)
+        dl = attribution_class(wrapper,**attribution_constructor_kwargs)
+        all_seq_attrs = []
+        all_cond_attrs = []
+        for sequence_baseline, conditioning_baseline in zip(sequence_baselines, conditioning_baselines):
+            seq_attr, cond_attr = dl.attribute(
+                inputs=(sequence, conditioning_state),
+                baselines=(sequence_baseline, conditioning_baseline),
+                **attribution_kwargs,
+            )
+            all_seq_attrs.append(seq_attr.detach().cpu())
+            all_cond_attrs.append(cond_attr.detach().cpu())
+        seq_attr = torch.stack(all_seq_attrs).mean(0)
+        cond_attr = torch.stack(all_cond_attrs).mean(0)
+    finally:
+        model.supplemental_predict_outputs = saved_supplemental
+
+    return {
+        'sequence_attributions': seq_attr,
+        'conditioning_state_attributions': cond_attr,
+    }
+
+def find_peaks(
+    predictions,
+    peak_threshold: float | None,
+    min_peak_distance_bins: int = 128,
+    weight_peaks_by_magnitude: bool = False,
+):
+    if peak_threshold is None:
+        peak_positions = torch.arange(predictions.shape[-1], dtype=torch.int)
+    else:
+        peak_positions = torch.tensor(
+            selected_peaks_from_target(
+                target = predictions.mean(dim=1).squeeze(0).cpu().numpy(),
+                peak_threshold = peak_threshold,
+                min_peak_distance_bins = 128,
+            ),
+            dtype=torch.long,
+        )
+    if weight_peaks_by_magnitude:
+        peak_weights = predictions.mean(dim=1).squeeze(0)[peak_positions]
+    else:
+        peak_weights = torch.ones_like(peak_positions, dtype=torch.float32)
+    return peak_positions, peak_weights     
+
+def build_attribution_baselines(
+    sequence: torch.Tensor,           # (B, C, L)
+    conditioning_state: torch.Tensor, # (B, states, C, L)
+    attribution_baselines_per_sample: int = 1,
+    attribution_baseline_transform: LoaderTransform | None = None
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    if attribution_baseline_transform is not None:
+        baseline_transform = attribution_baseline_transform
+    else:
+        baseline_transform = DinucShuffleSyntheticCpG(
+            cpg_frac = 0.95,
+        )
+    sequence_baselines, conditioning_baselines = zip(*[
+        baseline_transform(sequence, conditioning_state, torch.zeros(0), torch.zeros(0))[:2]
+        for _ in range(attribution_baselines_per_sample)
+    ])
+    return sequence_baselines, conditioning_baselines
+
+def make_attribution_wrapper(
+    model,
+    channel_subset: Set[int] | None = None,
+    positions: torch.Tensor | None = None,  # (n_positions,) — integer indices
+    weights: torch.Tensor | None = None,    # (n_positions,) — same length as positions
+) -> nn.Module:
+    class _Wrapper(nn.Module):
+        def __init__(self, model):
+            super().__init__()
+            self.model = model
+        def forward(self, sequence, conditioning_state):
+            preds = model(sequence, conditioning_state)
+            if channel_subset is not None:
+                track = preds[:, channel_subset, :].mean(dim=1)  # (B, L)
+            else:
+                track = preds.mean(dim=1)  # (B, L)
+            if positions is not None:
+                track = track[:, positions]  # (B, n_positions)
+            if weights is not None:
+                # weights should be (n_positions,), broadcasts to (B, n_positions)
+                return (track * weights).sum(dim=-1)  # (B,)
+            return track.sum(dim=-1)  # (B,)
+
+    return _Wrapper(model).eval()
+

@@ -29,7 +29,7 @@ def make_attribution_model():
     model = make_model()
     model.weight = torch.nn.Parameter(torch.ones(1))  # something for attribution to freeze and give back
     model.supplemental_predict_outputs = set()
-    model.predict_attribution_config = None
+    model.predict_extra_outputs = None
     model.true_conditioning_state_weight = 1.0
 
     def forward(sequence, conditioning_state, dataset_key):
@@ -110,7 +110,7 @@ def test_predict_step_adds_attributions_and_leaves_the_rest_alone():
     sequence, conditioning_state = make_inputs(variants=1)
     batch = {"sequence": sequence, "conditioning_state": conditioning_state, "specifier": ["a", "b"], "dataset_key": ["atlas"] * 2}
     plain = model.predict_step(batch, 0)
-    model.predict_attribution_config = make_config()
+    model.predict_extra_outputs = partial(compute_batch_attributions, config=make_config())
     result = model.predict_step(batch, 0)
     assert set(result) == {"predictions", "specifier", "attribution_conditioning_state_ATAC-seq", "attribution_conditioning_state_CAGE-seq"}
     assert torch.equal(result["predictions"], plain["predictions"]) and result["specifier"] == plain["specifier"]
@@ -118,7 +118,7 @@ def test_predict_step_adds_attributions_and_leaves_the_rest_alone():
     assert model.supplemental_predict_outputs == {"cpg_density"} and model.hooked_supplemental_outputs == {}
     assert model.weight.requires_grad  # frozen during the attribution, given back after
     unfrozen = make_config(freeze_parameters=False)
-    model.predict_attribution_config = unfrozen
+    model.predict_extra_outputs = partial(compute_batch_attributions, config=unfrozen)
     assert torch.equal(model.predict_step(batch, 0)["attribution_conditioning_state_ATAC-seq"], result["attribution_conditioning_state_ATAC-seq"])
 
 
