@@ -340,7 +340,8 @@ class ConditionedSeqNN(L.LightningModule):
         else:
             loss = loss_fn(*args,mask=mask)
         if log_name:
-            self.log(log_name,loss,sync_dist=False)            
+            # validation losses are averaged across ranks; training losses stay rank-local to avoid per-step communication
+            self.log(log_name,loss,sync_dist=log_name.startswith("val/"))
         return weight*loss
 
     def _calculate_auxiliary_losses(self, log_descriptor, mask, targets):
