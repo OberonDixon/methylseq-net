@@ -211,9 +211,17 @@ class CompositeDataset(Dataset):
         self._io_mappings_str = combined_df.to_csv(sep='\t', index=False)
         return self._io_mappings_str
 
+# Reads that fail with OSError (e.g. the filesystem is unavailable, or a virtual dataset's source file is: see raise_if_missing_source) are retried for 24 hours
+# (2880 tries, 30 s apart) before giving up, so an outage of the scratch filesystem stalls a run instead of killing it.
+MAX_READ_RETRIES = 2880
+READ_RETRY_DELAY = 30
+
 @gin.register
 @gin.configurable
 class BaseHDF5Dataset(Dataset):
+    # fill value of the floating-point virtual datasets, None for the default (0); see create_virtual_h5_with_attributes. Only set it where real values can never equal it.
+    missing_source_fill = None
+
     def __init__(
         self, 
         file_path, 
@@ -221,8 +229,8 @@ class BaseHDF5Dataset(Dataset):
         transforms: tuple = (), 
         return_specifiers: bool = False,
         datasets: set | None = None,
-        max_retries: int = 100, 
-        retry_delay: int = 2,
+        max_retries: int = MAX_READ_RETRIES, 
+        retry_delay: int = READ_RETRY_DELAY,
     ):
         """
         args:
@@ -246,7 +254,7 @@ class BaseHDF5Dataset(Dataset):
         self.retry_delay = retry_delay
         
         # it is crucial that self.file_path be virtual, because the file will be deleted in the __del__ function
-        self.file_path = create_virtual_h5_with_attributes(self.file_paths)
+        self.file_path = create_virtual_h5_with_attributes(self.file_paths, missing_source_fill=self.missing_source_fill)
         
         # Check dataset details
         lengths = []
@@ -328,7 +336,10 @@ class BaseHDF5Dataset(Dataset):
 @gin.register
 @gin.configurable
 class MultiMethylDataset(BaseHDF5Dataset):
-    def __init__(self, file_path, batch_size=None, transforms=(), return_specifiers=False, max_retries=100, retry_delay=2):
+    # sequence and methylation are in [0, 1] and tracks are counts >= 0, so -1 never occurs in real data; it marks reads from an inaccessible source file
+    missing_source_fill = -1
+
+    def __init__(self, file_path, batch_size=None, transforms=(), return_specifiers=False, max_retries=MAX_READ_RETRIES, retry_delay=READ_RETRY_DELAY):
         self.transforms = [transform() for transform in transforms]
         super().__init__(
             file_path=file_path,
@@ -349,6 +360,8 @@ class MultiMethylDataset(BaseHDF5Dataset):
                     sequence_np = f['sequence'][start_idx:end_idx]
                     methylation_np = f['methylation'][start_idx:end_idx]
                     target_np = f['tracks'][start_idx:end_idx]
+                    for name, array in (('sequence', sequence_np), ('methylation', methylation_np), ('tracks', target_np)):
+                        raise_if_missing_source(name, array, self.missing_source_fill)
                     if 'mask' in f:
                         mask_np = f['mask'][start_idx:end_idx]
                     else:
@@ -402,10 +415,14 @@ class MultiMethylDataset(BaseHDF5Dataset):
                     print(f"Max retries exceeded. Failed to read from HDF5 file: {self.file_path}", file=sys.stderr)
                     raise  # Re-raise the last caught exception
         
-def create_virtual_h5_with_attributes(file_paths):
+def create_virtual_h5_with_attributes(file_paths, missing_source_fill=None):
     """
     Creates a temporary HDF5 file that concatenates all datasets from the provided HDF5 files,
     while preserving both global and dataset-specific attributes.
+
+    HDF5 reads a virtual dataset whose source file cannot be opened (e.g. the filesystem is down) as the fill value, without raising.
+    missing_source_fill: if not None, the fill value of the floating-point virtual datasets (bool and integer datasets keep the default).
+    Pick a value that cannot occur in the real data, so that readers can detect a missing source with raise_if_missing_source.
     """
     temp_file = tempfile.NamedTemporaryFile(delete=False, suffix='.h5')
     temp_file.close()
@@ -453,7 +470,8 @@ def create_virtual_h5_with_attributes(file_paths):
 
         # Write virtual datasets and copy dataset attributes
         for name, layout in layouts.items():
-            vds = f_out.create_virtual_dataset(name, layout)
+            fill = missing_source_fill if missing_source_fill is not None and np.dtype(layout.dtype).kind == 'f' else None
+            vds = f_out.create_virtual_dataset(name, layout, fillvalue=fill)
 
             # Copy dataset-specific attributes from the first file containing this dataset
             for fp in file_paths:
@@ -464,6 +482,16 @@ def create_virtual_h5_with_attributes(file_paths):
                         break  # Copy attributes only from the first occurrence
 
     return output_path
+
+def raise_if_missing_source(name, array, missing_source_fill):
+    """
+    Raises OSError if any sample (index along axis 0) of a floating-point array is entirely the fill value of a virtual dataset,
+    which is what reading a sample whose source file is inaccessible returns (see create_virtual_h5_with_attributes).
+    A stray element equal to the fill value does not raise.
+    """
+    if missing_source_fill is not None and array.dtype.kind == 'f' and array.size > 0:
+        if (array.reshape(array.shape[0], -1) == missing_source_fill).all(axis=1).any():
+            raise OSError(f"'{name}' has a sample that is entirely the missing-source fill value ({missing_source_fill}): a source h5 file is inaccessible.")
 
 def _pack(values):
     # Filter out None values.

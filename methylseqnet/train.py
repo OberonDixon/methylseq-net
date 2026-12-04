@@ -20,6 +20,8 @@ from methylseqnet.datamodule import MethylSeqDataModule
 from collections import defaultdict
 import pynvml
 from lightning import Trainer
+from lightning.pytorch.strategies import DDPStrategy
+from datetime import timedelta
 from lightning.pytorch.callbacks import ModelCheckpoint
 from lightning.pytorch.loggers import WandbLogger
 from lightning.pytorch import Trainer, seed_everything
@@ -28,6 +30,10 @@ import pprint
 import logging
 import warnings
 import functools
+
+# How long a rank waits for the others in a collective operation before the run is aborted. The default of 30 minutes would kill a multi-GPU run
+# whose data loading stalls on an unavailable filesystem, which the dataset classes retry for 24 hours (see MAX_READ_RETRIES in dataset.py).
+DDP_TIMEOUT = timedelta(hours=24)
 
 os.environ["SLURM_JOB_NAME"] = "interactive"
 
@@ -224,7 +230,7 @@ Current epoch: {current_epoch+start_checkpoint_epoch}, target epoch: {target_epo
                     accelerator='auto', 
                     devices=gpus, 
                     max_epochs=target_epoch,
-                    strategy="ddp_find_unused_parameters_true",
+                    strategy=DDPStrategy(find_unused_parameters=True, timeout=DDP_TIMEOUT),
                     accumulate_grad_batches=accumulate_grad_batches,
                     log_every_n_steps=samples_per_log//accumulate_grad_batches,
                 )  
@@ -257,7 +263,7 @@ Current epoch: {current_epoch+start_checkpoint_epoch}, target epoch: {target_epo
             accelerator='auto', 
             devices=gpus, 
             max_epochs=max_epochs,
-            strategy="ddp_find_unused_parameters_true",
+            strategy=DDPStrategy(find_unused_parameters=True, timeout=DDP_TIMEOUT),
             accumulate_grad_batches=accumulate_grad_batches,
             log_every_n_steps=samples_per_log//accumulate_grad_batches,
         )    
