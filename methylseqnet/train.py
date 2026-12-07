@@ -333,7 +333,8 @@ def create_callbacks(
             best_val_checkpoint,
             reset_on_train_start=starting_from_best, # only reset if starting from a best checkpoint -> then we want the callback state reset
             )
-        callbacks.extend([temp_checkpoint,best_val_checkpoint,reset_best_score])
+        # best before temp: temp-checkpoint, which continues resume from, must record the best score including this epoch
+        callbacks.extend([best_val_checkpoint,temp_checkpoint,reset_best_score])
     if haplotype_metrics:
         try:
             from methylseqnet_repro.paths import genomes, pacbio_5mC_tracks, fiberseq_tracks, rna_tracks
