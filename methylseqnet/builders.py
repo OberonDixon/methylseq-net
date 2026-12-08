@@ -1777,6 +1777,14 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
     unphased_fiberseq_file), each bin by itself. The depth files of the copy number correction play no part. A bin
     with no reads in the unphased file is not masked, and neither is any bin of a cell line whose phases are its
     unphased file (a haploid line). The labels at masked bins are kept as computed.
+
+    Masking thinly covered loci: with min_phase_depth (default None, no masking) a bin is masked where the depth of
+    any phase is below it, since a depth-corrected value from very few reads is mostly noise, and can be large (one
+    accessible read out of one). The depth of a phase is the mean over the bin of the per-base sum of the depth files
+    listed for that phase: fiberseq_depth_files for the Fiber-seq (which go with DepthCorrectedBigWigLabelHandler),
+    rna_depth_files for the RNA (needed here whether or not rna_depth_correction is set). Like the phasing mask it applies to every phase, for its
+    task only, and the labels are kept as computed. With a single (unphased) phase it is a minimum on the depth of all
+    reads. A bin without any depth, or off the end of a contig, is masked. The two masks add up.
     """
     TSV_COLUMNS = ['state_name','methylation_files','fiberseq_files','fiberseq_depth_files','rna_files','rna_depth_files','unphased_rna_file','unphased_rna_depth_files','unphased_fiberseq_file']
     OPTIONAL_TSV_COLUMNS = ['vcf_file','vcf_sample']
@@ -1802,7 +1810,11 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
             min_phased_fraction: float=None,
             state_names: list=None,
             apply_variants: bool=False,
+            min_phase_depth: float=None,
     ):
+        if min_phase_depth is not None and not min_phase_depth > 0:
+            raise ValueError(f"min_phase_depth must be positive or None, got {min_phase_depth}.")
+        self.min_phase_depth = min_phase_depth
         if min_phased_fraction is not None and not 0 < min_phased_fraction <= 1:
             raise ValueError(f"min_phased_fraction must be in (0, 1] or None, got {min_phased_fraction}.")
         self.min_phased_fraction = min_phased_fraction
@@ -1855,6 +1867,8 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
         self.rna_label_handlers = []
         self.unphased_rna_loaders = []
         self.unphased_fiberseq_loaders = []
+        self.fiber_depth_loaders = []
+        self.rna_depth_loaders = []
         self.io_mappings_list = []
         channel = 0
         for cell_type, cell_line in enumerate(cell_lines):
@@ -1866,6 +1880,10 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
             methylation_names = tuple(Path(methylation_file).name for methylation_file in methylation_files)
 
             fiberseq_files = cell_line['fiberseq_files']
+            self.fiber_depth_loaders.append(
+                self._phase_depth_loaders(cell_line, 'fiberseq', label_bin_size, cell_lines_tsv))
+            self.rna_depth_loaders.append(
+                self._phase_depth_loaders(cell_line, 'rna', label_bin_size, cell_lines_tsv))
             if fiberseq_files is not None:
                 if cell_line['fiberseq_depth_files'] is None and issubclass(fiberseq_handler_cls, DepthCorrectedBigWigLabelHandler):
                     raise ValueError(f"Cell line {self.state_names[cell_type]}: {fiberseq_handler_cls.__name__} requires fiberseq_depth_files in {cell_lines_tsv}.")
@@ -1962,6 +1980,18 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
         if self.num_tracks == 0:
             raise ValueError(f"{cell_lines_tsv} defines no Fiber-seq or RNA tasks.")
 
+    def _phase_depth_loaders(self, cell_line, data_type, label_bin_size, cell_lines_tsv):
+        """
+        For min_phase_depth, one loader per phase of the depth files of a cell line's track, or None if there is no
+        such track or no masking.
+        """
+        if self.min_phase_depth is None or cell_line[f'{data_type}_files'] is None:
+            return None
+        depth_files = cell_line[f'{data_type}_depth_files']
+        if depth_files is None:
+            raise ValueError(f"Cell line {cell_line['state_name']}: min_phase_depth requires {data_type}_depth_files in {cell_lines_tsv}.")
+        return [MultiBigWigLabelHandler(bigwig_files=phase_files, label_bin_size=label_bin_size) for phase_files in depth_files]
+
     @classmethod
     def _parse_cell_lines_tsv(cls, cell_lines_tsv, num_phases):
         """Parse and validate the cell lines TSV into a list of dicts of per-phase file lists (or None)."""
@@ -2053,6 +2083,20 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
         all_reads = np.array(unphased_handler.load_read_counts_batch(sample_list))
         return (all_reads > 0) & (np.minimum(phased_reads, all_reads) < self.min_phased_fraction * all_reads)
 
+    def _thin_bins(self, depth_loaders, sample_list):
+        """
+        For one task, the bins where the depth of any phase is below min_phase_depth: a (number of samples,
+        label_num_bins) boolean array, or None if there is no masking.
+        """
+        if depth_loaders is None:
+            return None
+        # the loader gives the mean over its files of the sum over the bin; the depth is the sum of the files, per base
+        depths = [
+            np.array(loader.load_read_counts_batch(sample_list)) * len(loader.bigwig_files) / loader.label_bin_size
+            for loader in depth_loaders
+        ]
+        return np.min(depths, axis=0) < self.min_phase_depth
+
     def process_batch(
         self,
         indices_list,
@@ -2099,8 +2143,8 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
 
         # tracks_list[track] -> list over samples of (num_phases, label_num_bins), in channel order
         tracks_list = []
-        # poorly_phased_list[track] -> (num_samples, label_num_bins) boolean array of the bins that are masked for the track, or None
-        poorly_phased_list = []
+        # masked_bins_list: (track, (num_samples, label_num_bins) boolean array of bins to mask for that track, or None)
+        masked_bins_list = []
         for cell_line_idx in range(self.num_cell_lines):
             if self.fiber_label_handlers[cell_line_idx] is not None:
                 fiber_phases_list = [handler.load_labels_batch(sample_list) for handler in self.fiber_label_handlers[cell_line_idx]]
@@ -2108,8 +2152,10 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
                     np.stack([fiber_phases_list[phase][sample_idx] for phase in range(self.num_phases)])
                     for sample_idx in range(num_samples)
                 ])
-                poorly_phased_list.append(self._poorly_phased_bins(
-                    self.fiber_label_handlers[cell_line_idx], self.unphased_fiberseq_loaders[cell_line_idx], sample_list))
+                track = len(tracks_list) - 1
+                masked_bins_list.append((track, self._poorly_phased_bins(
+                    self.fiber_label_handlers[cell_line_idx], self.unphased_fiberseq_loaders[cell_line_idx], sample_list)))
+                masked_bins_list.append((track, self._thin_bins(self.fiber_depth_loaders[cell_line_idx], sample_list)))
             if self.rna_label_handlers[cell_line_idx] is not None:
                 rna_phases_list = [handler.load_labels_batch(sample_list) for handler in self.rna_label_handlers[cell_line_idx]]
                 rna_list = [
@@ -2125,19 +2171,21 @@ class PhasedFiberRNA(MultimethylMultitaskIOHandler):
                     normalized_phased_counts = phased_counts * scaling_factor[:, np.newaxis, :]
                     rna_list = [normalized_phased_counts[i] for i in range(num_samples)]
                 tracks_list.append(rna_list)
-                poorly_phased_list.append(self._poorly_phased_bins(
-                    self.rna_label_handlers[cell_line_idx], self.unphased_rna_loaders[cell_line_idx], sample_list))
+                track = len(tracks_list) - 1
+                masked_bins_list.append((track, self._poorly_phased_bins(
+                    self.rna_label_handlers[cell_line_idx], self.unphased_rna_loaders[cell_line_idx], sample_list)))
+                masked_bins_list.append((track, self._thin_bins(self.rna_depth_loaders[cell_line_idx], sample_list)))
 
         label_list = [
             np.stack([track[sample_idx] for track in tracks_list], axis=-1)
             for sample_idx in range(num_samples)
         ]
-        # masks are (num_phases, label_num_bins, num_tracks); a poorly phased bin is masked in every phase, for its task only
+        # masks are (num_phases, label_num_bins, num_tracks); a poorly phased or thin bin is masked in every phase, for its task only
         mask_list = [np.ones_like(labels,dtype=bool) for labels in label_list]
-        for track, poorly_phased in enumerate(poorly_phased_list):
-            if poorly_phased is not None:
+        for track, masked_bins in masked_bins_list:
+            if masked_bins is not None:
                 for sample_idx in range(num_samples):
-                    mask_list[sample_idx][:, poorly_phased[sample_idx], track] = False
+                    mask_list[sample_idx][:, masked_bins[sample_idx], track] = False
 
         with lock: # we need the lock so allow parallel threads to all write to the same output file
             dataset_writer.write_chunk(
