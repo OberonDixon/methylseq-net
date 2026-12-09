@@ -94,6 +94,12 @@ class PreprocessingPipeline:
         manager = Manager()  # Create a manager
         self.lock = manager.Lock()  # Create a lock via the manager
         print(f'splits to process:{self.splits}')
+        # a failed batch does not stop the run; failures are raised together once every split has been written
+        failed_splits = []
+        def report_failure(split, e):
+            failed_splits.append(split)
+            print(f"Batch processing failed with exception: {e}")
+            traceback.print_exc()
         for split in self.splits:
             batches = self.sample_batches_by_split[split]
             # Each key here is a data split that will want its own dataset. Most recent one is stored as class attribute
@@ -101,12 +107,15 @@ class PreprocessingPipeline:
             if sequential:
                 for indices_list,sample_list in tqdm(batches,
                                                       desc=f'processing and writing {split} to {self.dataset_writer.output_path.name}'):
-                    self.multitask_io_handler.process_batch(
-                        indices_list,
-                        sample_list,
-                        self.dataset_writer,
-                        self.lock,
-                    )          
+                    try:
+                        self.multitask_io_handler.process_batch(
+                            indices_list,
+                            sample_list,
+                            self.dataset_writer,
+                            self.lock,
+                        )
+                    except Exception as e:
+                        report_failure(split, e)
             else:
                 with ProcessPoolExecutor(max_workers=max_workers) as executor:
                     futures = [executor.submit(
@@ -121,8 +130,9 @@ class PreprocessingPipeline:
                         try:
                             future.result()
                         except Exception as e:
-                            print(f"Parallel processing failed with exception: {e}")
-                            traceback.print_exc()
+                            report_failure(split, e)
+        if failed_splits:
+            raise RuntimeError(f"{len(failed_splits)} batches failed in splits {sorted(set(failed_splits))}; those output files are incomplete.")
 
 def pretrained_model_embeddings():
     parser = argparse.ArgumentParser(description="Save model embeddings for one or more datasets.")
