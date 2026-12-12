@@ -194,6 +194,7 @@ def recorded(monkeypatch):
     class StubDataModule:
         def __init__(self, **kwargs):
             calls['dataset_path'] = kwargs['predict_dataset_file']
+            calls['transforms'] = kwargs.get('transforms', 'not passed')
         def setup(self, stage):
             pass
 
@@ -246,3 +247,13 @@ def test_predict_dataset_restriction_needs_a_dict_and_io_mappings(tmp_path, reco
     bare = write_dataset_file(tmp_path, 'bare.h5', [], io_mappings=False)
     with pytest.raises(KeyError):
         make_predictor(make_model()).predict_dataset({'phased': bare}, tmp_path / 'out', restrict_to_dataset_tasks=True)
+
+
+def test_predict_dataset_passes_no_transforms_by_default(tmp_path, recorded):
+    # the data module must never fall back to the transforms bound by the checkpoint's gin config (training augmentations)
+    path = write_dataset_file(tmp_path, 'fold3.h5', HEPG2_FILE)
+    make_predictor(make_model()).predict_dataset({'phased': path}, tmp_path / 'out')
+    assert recorded['transforms'] == ()
+    marker = (object,)
+    make_predictor(make_model()).predict_dataset({'phased': path}, tmp_path / 'out', transforms=marker)
+    assert recorded['transforms'] == marker

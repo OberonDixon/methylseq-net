@@ -137,6 +137,7 @@ class Predictor:
         no_targets: bool = False,
         restrict_to_dataset_tasks: bool = False,
         attribution: AttributionConfig | None = None,
+        transforms: tuple = (),
         **kwargs,
     ):
         """
@@ -171,6 +172,7 @@ class Predictor:
         data_module = MethylSeqDataModule(
             predict_dataset_file = dataset_path,
             batch_size = 1,
+            transforms = transforms,
             **kwargs,
         )
         data_module.setup(stage="predict")
