@@ -257,3 +257,11 @@ def test_predict_dataset_passes_no_transforms_by_default(tmp_path, recorded):
     marker = (object,)
     make_predictor(make_model()).predict_dataset({'phased': path}, tmp_path / 'out', transforms=marker)
     assert recorded['transforms'] == marker
+
+
+def test_supplemental_outputs_default_is_the_same_for_api_and_cli():
+    import argparse, inspect
+    predictor_default = inspect.signature(predict_module.Predictor.__init__).parameters['supplemental_outputs'].default
+    assert predictor_default is None          # resolved to DEFAULT_SUPPLEMENTAL_OUTPUTS in __init__; set() still means none
+    assert set(predict_module.DEFAULT_SUPPLEMENTAL_OUTPUTS) == {
+        'conditional_seq_rep', 'unconditional_seq_rep', 'true_conditioning_state_rep', 'imputed_conditioning_state_rep', 'cpg_density'}

@@ -41,6 +41,16 @@ from methylseqnet.attribution import AttributionConfig, describe_transform, comp
 # has to be far longer than any merge (the default is 30 minutes).
 MULTI_RANK_TIMEOUT = timedelta(hours=24)
 
+# The supplemental outputs saved next to the predictions unless the caller picks others: the default of both the Python API (Predictor) and the command line
+# (--supplemental-outputs), so a run gives the same fields either way. Pass an empty set / list for none.
+DEFAULT_SUPPLEMENTAL_OUTPUTS = (
+    "conditional_seq_rep",
+    "unconditional_seq_rep",
+    "true_conditioning_state_rep",
+    "imputed_conditioning_state_rep",
+    "cpg_density",
+)
+
 
 class Predictor:
     def __init__(
@@ -48,7 +58,7 @@ class Predictor:
         model: str | Path | nn.Module | None = None,
         true_conditioning_state_weight: float | None = None,
         device: str = 'auto',
-        supplemental_outputs: set = set(),
+        supplemental_outputs: set | None = None,    # None: DEFAULT_SUPPLEMENTAL_OUTPUTS, as on the command line; set() for none
         remove_crop_for_variable_input_length: bool = False,
         crop_off_output: int | None = None,
         crop_off_conditioning_input: int | None = None,
@@ -97,7 +107,7 @@ class Predictor:
         self.model.eval()
         self.supplemental_predict_outputs_at_load_time = self.model.supplemental_predict_outputs
         self.true_conditioning_state_weight_at_load_time = self.model.true_conditioning_state_weight
-        self.model.supplemental_predict_outputs = supplemental_outputs
+        self.model.supplemental_predict_outputs = set(DEFAULT_SUPPLEMENTAL_OUTPUTS if supplemental_outputs is None else supplemental_outputs)
         if true_conditioning_state_weight is not None:
             self.model.true_conditioning_state_weight = true_conditioning_state_weight
         self.model.to(self.device)
@@ -489,13 +499,6 @@ class Predictor:
 
 def main():
     logging.basicConfig(level=logging.INFO)
-    DEFAULT_SUPPLEMENTAL_OUTPUTS = [
-        "conditional_seq_rep",
-        "unconditional_seq_rep",
-        "true_conditioning_state_rep",
-        "imputed_conditioning_state_rep",
-        "cpg_density",
-    ]
     parser = argparse.ArgumentParser(description="Run predictions with a specified model.")
     parser.add_argument("--dataset-keys", nargs='+', required=True, help="Dataset keys (e.g., atlas, longread) corresponding to the datasets being predicted on (must match length of --dataset-files)")
     parser.add_argument("--dataset-files", nargs='+', required=True, help="Paths to dataset H5 files (must match length of --dataset-keys)")
@@ -509,7 +512,7 @@ def main():
     parser.add_argument("--true-conditioning-state-weight", type=float, default=None, help="If set, override the model's true_conditioning_state_weight with this value for prediction.")
     parser.add_argument("--no-targets", action='store_true', help="If set, do not include target tracks in the output H5 files.")
     parser.add_argument("--restrict-to-dataset-tasks", action='store_true', help="If set, predict and save only the tasks that each dataset file describes in its own io_mappings (matched to the tasks of its --dataset-keys entry by state_name and data_type), in the order of the file's tracks, instead of all tasks of the dataset key. For files with a subset of the tasks, such as one cell line.")
-    parser.add_argument("--supplemental-outputs", nargs="*", required=False, default=DEFAULT_SUPPLEMENTAL_OUTPUTS, help=f"Supplemental outputs to include in predictions. Default: {DEFAULT_SUPPLEMENTAL_OUTPUTS}")
+    parser.add_argument("--supplemental-outputs", nargs="*", required=False, default=list(DEFAULT_SUPPLEMENTAL_OUTPUTS), help=f"Supplemental outputs to include in predictions. Default: {list(DEFAULT_SUPPLEMENTAL_OUTPUTS)}")
     parser.add_argument("--synthetic-cpg", action='store_true', help="If set, add synthetic CpG data.")
     parser.add_argument("--variable-input-length", action='store_true', help="If set, sequence length can be any integer multiple of 128 that is >=16384.")
     parser.add_argument("--crop-off-output", type=int, default=None, help="If set, override the model's crop_off_output for prediction: output bins removed from each side. Cannot be combined with --variable-input-length.")
