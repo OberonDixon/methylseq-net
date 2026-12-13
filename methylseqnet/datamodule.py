@@ -7,6 +7,7 @@ from torch.utils.data import Dataset, DataLoader
 from lightning.pytorch import LightningDataModule
 
 from methylseqnet.dataset import MultiMethylDataset, CompositeDataset
+from methylseqnet.reproducibility import EpochSeededDataLoader, training_epoch
 
 @gin.configurable
 class MethylSeqDataModule(LightningDataModule):
@@ -23,6 +24,7 @@ class MethylSeqDataModule(LightningDataModule):
         dataset_class=MultiMethylDataset,
         pow=False, # temporarily restored for backwards compatibility; does nothing
         num_workers=4,
+        random_seed=None,
     ):
         super().__init__()
         self.train_dataset_dict = train_dataset_file if isinstance(train_dataset_file, dict) else {"dataset":train_dataset_file} if train_dataset_file is not None else None
@@ -45,6 +47,8 @@ class MethylSeqDataModule(LightningDataModule):
         self.dataset_weights = dataset_weights
         self.dataset_class = dataset_class
         self.num_workers = num_workers
+        # if set, the training dataloader workers are seeded from (random_seed, epoch), so that a resumed run draws what an uninterrupted one would
+        self.random_seed = random_seed
 
     def _create_datasets_from_dict(self, dataset_dict, transforms=None, **kwargs):
         """Create dataset instances from a dict of {key: file_path(s)}."""
@@ -107,7 +111,12 @@ class MethylSeqDataModule(LightningDataModule):
     def train_dataloader(self):
         if self.train_dataset_dict is None:
             raise ValueError("Train dataset is not set. Provide `train_dataset_file`.")
-        return DataLoader(self.train_dataset, batch_size=self.batch_size, shuffle=False, num_workers=self.num_workers)
+        if self.random_seed is None:
+            return DataLoader(self.train_dataset, batch_size=self.batch_size, shuffle=False, num_workers=self.num_workers)
+        return EpochSeededDataLoader(
+            self.train_dataset, batch_size=self.batch_size, shuffle=False, num_workers=self.num_workers,
+            seed=self.random_seed, epoch_fn=lambda: training_epoch(self.trainer),
+        )
 
     def val_dataloader(self):
         if self.validation_dataset_dict is None:

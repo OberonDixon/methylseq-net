@@ -17,6 +17,7 @@ from methylseqnet.callbacks import CHECKPOINT_MODES, DEFAULT_CHECKPOINT_MONITOR,
 from methylseqnet.callbacks import ConditionalBestScoreReset, GPUMemoryLogger, CPUMemoryLogger, HaplotypedPredLogger, ValidationMetricsLogger, RepresentationVarianceExplainedByCpGLogger, HaplotypeDifferentialMetricsLogger, SubmodulesGradientNormLogger
 from methylseqnet.model import ConditionedSeqNN
 from methylseqnet.datamodule import MethylSeqDataModule
+from methylseqnet.reproducibility import EpochReseed
 from collections import defaultdict
 import pynvml
 from lightning import Trainer
@@ -36,6 +37,9 @@ import functools
 DDP_TIMEOUT = timedelta(hours=24)
 
 os.environ["SLURM_JOB_NAME"] = "interactive"
+
+# --deterministic choices, as the value of the Lightning Trainer's deterministic argument; None leaves torch's algorithm settings untouched
+DETERMINISTIC_MODES = {'off': None, 'warn': 'warn', 'strict': True}
 
 def get_current_epoch(ckpt_path):
     if ckpt_path and os.path.isfile(ckpt_path):
@@ -60,6 +64,7 @@ def main(
     haplotype_metrics = False,
     track_gradients_for_modules = [],
     checkpoint_monitor = DEFAULT_CHECKPOINT_MONITOR,
+    deterministic = 'off',
 ):
     """
     Train a ConditionedSeqNN model based on a training gin config file that specifies both architecture and training plan
@@ -80,9 +85,17 @@ def main(
         checkpoint_monitor: the validation metric whose best value picks the best checkpoint: 'val/mean_pearson' (default; mean of the finite
             across-dataset Pearson metrics, higher is better) or 'val/loss' (lower is better). Falls back to 'val/loss' with a warning if the model
             has no across-dataset Pearson metrics. A run resumed from a checkpoint trained with the other monitor starts with an empty best tracker.
+        random_seed: seed of the run. The random state of every training epoch (augmentation, sampling, dropout) is derived from (random_seed, epoch),
+            so a run resumed from a checkpoint draws what an uninterrupted run would. Same seed, same hardware and software, and same number of GPUs are
+            needed for runs to match, and without `deterministic` the match is only approximate (nondeterministic CUDA kernels).
+        deterministic: 'off' (default), 'warn' or 'strict'. Passed to the Lightning Trainer as deterministic=False/'warn'/True, which makes torch use
+            deterministic algorithms (and cuDNN deterministic, no benchmark, fixed cuBLAS workspace). 'strict' raises on operations that have no
+            deterministic implementation; 'warn' only warns, so use it to find them. Deterministic algorithms can be slower.
 
     TODO: refactor logic for resume from requeue vs starting from a possibly-differently-configured checkpoint to increase clarity and who handles what
     """
+    if deterministic not in DETERMINISTIC_MODES:
+        raise ValueError(f"deterministic must be one of {sorted(DETERMINISTIC_MODES)}, got {deterministic!r}.")
     seed_everything(random_seed, workers=True)
 
     gin.parse_config_file(config)
@@ -101,6 +114,7 @@ def main(
     else:
         data_module = MethylSeqDataModule()
         batch_size = data_module.batch_size
+    data_module.random_seed = random_seed
     
     # determine accumulate_grad_batches based on samples_per_step
     batch_by_gpus = batch_size * (torch.cuda.device_count() if gpus=='auto' else int(gpus))
@@ -224,10 +238,12 @@ Current epoch: {current_epoch+start_checkpoint_epoch}, target epoch: {target_epo
                         starting_from_best=starting_from_best,
                         track_gradients_for_modules=track_gradients_for_modules,
                         checkpoint_monitor=checkpoint_monitor,
+                        random_seed=random_seed,
                     ),
                     default_root_dir=model_dir,
                     logger=logger,
                     accelerator='auto', 
+                    deterministic=DETERMINISTIC_MODES[deterministic],
                     devices=gpus, 
                     max_epochs=target_epoch,
                     strategy=DDPStrategy(find_unused_parameters=True, timeout=DDP_TIMEOUT),
@@ -257,10 +273,12 @@ Current epoch: {current_epoch+start_checkpoint_epoch}, target epoch: {target_epo
                 starting_from_best=starting_from_best,
                 track_gradients_for_modules=track_gradients_for_modules,
                 checkpoint_monitor=checkpoint_monitor,
+                random_seed=random_seed,
             ),
             default_root_dir=model_dir,
             logger=logger,
             accelerator='auto', 
+            deterministic=DETERMINISTIC_MODES[deterministic],
             devices=gpus, 
             max_epochs=max_epochs,
             strategy=DDPStrategy(find_unused_parameters=True, timeout=DDP_TIMEOUT),
@@ -296,6 +314,7 @@ def create_callbacks(
     starting_from_best=False,
     track_gradients_for_modules=[],
     checkpoint_monitor=DEFAULT_CHECKPOINT_MONITOR,
+    random_seed=None,
 ) -> list:
     """
     Create a list of callbacks for the Trainer, including checkpointing and logging.
@@ -307,8 +326,11 @@ def create_callbacks(
         starting_from_best: if True, reset best score tracking in ConditionalBestScoreReset callback
         track_gradients_for_modules: list of module names for which to log gradient norms
         checkpoint_monitor: validation metric whose best value picks the best checkpoint, a key of CHECKPOINT_MODES (resolve it with resolve_checkpoint_monitor first)
+        random_seed: if not None, reseed the main-process random state at the start of every training epoch from (random_seed, epoch)
     """
     callbacks = [GPUMemoryLogger(),ValidationMetricsLogger(),RepresentationVarianceExplainedByCpGLogger(),HaplotypeDifferentialMetricsLogger(),CPUMemoryLogger()]
+    if random_seed is not None:
+        callbacks.append(EpochReseed(random_seed))
     if not no_checkpoints:
         suffix = f"-{stage_name}" if stage_name is not None else ""
         # Temporary checkpoint written every epoch
@@ -376,6 +398,7 @@ def cli():
     parser.add_argument('--haplotype-metrics', action='store_true', help='Log haplotype-specific predictions, metrics and plots (GM12878 chrX regions) at the end of each validation epoch.')
     parser.add_argument('--track-gradients-for-modules', nargs='+', type=str, required=False, default=[], help='Log gradient norms for the parameters whose names start with each given module name (off by default).')
     parser.add_argument('--checkpoint-monitor', type=str, required=False, default=DEFAULT_CHECKPOINT_MONITOR, choices=sorted(CHECKPOINT_MODES), help='Validation metric whose best value picks the best checkpoint: val/mean_pearson (mean of the finite across-dataset Pearson metrics, higher is better) or val/loss. Falls back to val/loss if the model has no such Pearson metrics. Resuming a run with a different monitor than it was trained with starts with an empty best tracker.')
+    parser.add_argument('--deterministic', type=str, required=False, default='off', choices=sorted(DETERMINISTIC_MODES), help="Use deterministic torch algorithms (cuDNN deterministic, no benchmark, fixed cuBLAS workspace): 'strict' raises on operations without a deterministic implementation, 'warn' only warns about them, 'off' (default) leaves them nondeterministic. Slower. Needs --seed to be meaningful.")
     parser.add_argument('--seed', type=int, required=False, default=(int(time.time() * 1_000_000) + os.getpid()) % (2**32), help='Random seed for reproducibility.')
     parser.add_argument(
         "--logging-level",
@@ -417,6 +440,7 @@ def cli():
         haplotype_metrics=args.haplotype_metrics,
         track_gradients_for_modules=args.track_gradients_for_modules,
         checkpoint_monitor=args.checkpoint_monitor,
+        deterministic=args.deterministic,
     )
 
 if __name__ == '__main__':
