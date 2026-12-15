@@ -46,7 +46,7 @@ options:
                         Supplemental outputs to include in predictions. Default: ['conditional_seq_rep', 'unconditional_seq_rep', 'true_conditioning_state_rep', 'imputed_conditioning_state_rep', 'cpg_density']
   --synthetic-cpg       If set, add synthetic CpG data.
   --variable-input-length
-                        If set, sequence length can be any integer multiple of 128 that is >=16384.
+                        If set, sequence length can be any integer multiple of 128 that is >=16384. Use one input length per process (see README).
   --crop-off-output CROP_OFF_OUTPUT
                         If set, override the model's crop_off_output for prediction: output bins removed from each side. Cannot be combined with --variable-input-length.
   --crop-off-conditioning-input CROP_OFF_CONDITIONING_INPUT
@@ -57,6 +57,8 @@ options:
   --num-workers NUM_WORKERS
                         Number of data loader workers
 ```
+**Variable input length (Borzoi models).** Needs `borzoi-pytorch>=0.5.1`: 0.4.1 used wrong attention positions for any input shorter than 524,288 bp. In 0.5.1 a model's attention positions are fixed by the length of the first sequence it sees, so keep one input length per loaded model (one `methylseqnet-predict` run, or one `Predictor`); load the model again to switch lengths.
+
 #### Preprocess data
 Preprocessing scripts take in standard bioinformatic files aligned to a reference. Preprocessing is configured using gin config files.
 ```

@@ -19,7 +19,7 @@ dependencies = [
     "h5py>=3.11.0",
     "pyBigWig>=0.3.22",
     "wandb>=0.21",
-    "borzoi-pytorch>=0.4.1",
+    "borzoi-pytorch>=0.5.1",  # 0.4.1 gives wrong attention positions for inputs shorter than 524,288 bp
     "basenji2-pytorch>=0.1.2",
     "alphagenome-pytorch @ git+https://github.com/genomicsxai/alphagenome-pytorch",
     "huggingface-hub>=0.20.0",

@@ -514,7 +514,7 @@ def main():
     parser.add_argument("--restrict-to-dataset-tasks", action='store_true', help="If set, predict and save only the tasks that each dataset file describes in its own io_mappings (matched to the tasks of its --dataset-keys entry by state_name and data_type), in the order of the file's tracks, instead of all tasks of the dataset key. For files with a subset of the tasks, such as one cell line.")
     parser.add_argument("--supplemental-outputs", nargs="*", required=False, default=list(DEFAULT_SUPPLEMENTAL_OUTPUTS), help=f"Supplemental outputs to include in predictions. Default: {list(DEFAULT_SUPPLEMENTAL_OUTPUTS)}")
     parser.add_argument("--synthetic-cpg", action='store_true', help="If set, add synthetic CpG data.")
-    parser.add_argument("--variable-input-length", action='store_true', help="If set, sequence length can be any integer multiple of 128 that is >=16384.")
+    parser.add_argument("--variable-input-length", action='store_true', help="If set, sequence length can be any integer multiple of 128 that is >=16384. Use one input length per process (see README).")
     parser.add_argument("--crop-off-output", type=int, default=None, help="If set, override the model's crop_off_output for prediction: output bins removed from each side. Cannot be combined with --variable-input-length.")
     parser.add_argument("--crop-off-conditioning-input", type=int, default=None, help="If set, override the model's crop_off_conditioning_input for prediction: bp removed from each side of the conditioning input. Cannot be combined with --variable-input-length.")
     parser.add_argument("--center-methyl-frac", type=float, default=0.05, help="Fraction of CpGs methylated in the center window.")
