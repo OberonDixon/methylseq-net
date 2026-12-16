@@ -102,7 +102,8 @@ options:
                         Unique identifier for a checkpoint from which to restart. Hyperparameter mistmatch may cause errors.
   --no-wandb            Do not save WandB logs.
   --no-checkpoints      Do not save model checkpoints.
-  --haplotype-metrics   Log haplotype-specific predictions, metrics and plots (GM12878 chrX regions) at the end of each validation epoch.
+  --haplotype-metrics   Also log predictions, metrics and plots for two GM12878 chrX regions at the end of each validation epoch (needs
+                        methylseqnet_repro data paths). The haplo/ metrics on the phased validation data are always logged.
   --track-gradients-for-modules TRACK_GRADIENTS_FOR_MODULES [TRACK_GRADIENTS_FOR_MODULES ...]
                         Log gradient norms for the parameters whose names start with each given module name (off by default).
   --seed SEED           Random seed for reproducibility.

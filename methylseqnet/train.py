@@ -81,7 +81,7 @@ def main(
             best-checkpoint will be used; this can't be overridden right now.
         no_wandb: if True, do not save WandB logs
         no_checkpoints: if True, do not save model checkpoints
-        haplotype_metrics: if True, log haplotype-specific predictions and metrics (HaplotypedPredLogger) during training; off by default
+        haplotype_metrics: if True, also log HaplotypedPredLogger predictions, metrics and plots for two GM12878 chrX regions; off by default. The haplo/ validation metrics (HaplotypeDifferentialMetricsLogger) are always logged
         checkpoint_monitor: the validation metric whose best value picks the best checkpoint: 'val/mean_pearson' (default; mean of the finite
             across-dataset Pearson metrics, higher is better) or 'val/loss' (lower is better). Falls back to 'val/loss' with a warning if the model
             has no across-dataset Pearson metrics. A run resumed from a checkpoint trained with the other monitor starts with an empty best tracker.
@@ -322,7 +322,7 @@ def create_callbacks(
         model_dir: directory where model checkpoints will be saved
         no_checkpoints: if True, do not create checkpoint callbacks
         stage_name: if provided, used to suffix the best-checkpoint filename
-        haplotype_metrics: if True, log haplotype-specific predictions and metrics (HaplotypedPredLogger) during training; off by default
+        haplotype_metrics: if True, also log HaplotypedPredLogger predictions, metrics and plots for two GM12878 chrX regions; off by default. The haplo/ validation metrics (HaplotypeDifferentialMetricsLogger) are always logged
         starting_from_best: if True, reset best score tracking in ConditionalBestScoreReset callback
         track_gradients_for_modules: list of module names for which to log gradient norms
         checkpoint_monitor: validation metric whose best value picks the best checkpoint, a key of CHECKPOINT_MODES (resolve it with resolve_checkpoint_monitor first)
@@ -395,7 +395,7 @@ def cli():
     parser.add_argument('--wandb-run-id', type=str, required=False, default=None, help='WandB run ID to resume. Use to continue curves from a previous run when starting from its checkpoint.')
     parser.add_argument('--no-wandb', action='store_true', help='Do not save WandB logs.')
     parser.add_argument('--no-checkpoints', action='store_true', help='Do not save model checkpoints.')
-    parser.add_argument('--haplotype-metrics', action='store_true', help='Log haplotype-specific predictions, metrics and plots (GM12878 chrX regions) at the end of each validation epoch.')
+    parser.add_argument('--haplotype-metrics', action='store_true', help='Also log predictions, metrics and plots for two GM12878 chrX regions at the end of each validation epoch (HaplotypedPredLogger; needs methylseqnet_repro data paths). Separate from the haplo/ metrics on the phased validation data, which are always logged.')
     parser.add_argument('--track-gradients-for-modules', nargs='+', type=str, required=False, default=[], help='Log gradient norms for the parameters whose names start with each given module name (off by default).')
     parser.add_argument('--checkpoint-monitor', type=str, required=False, default=DEFAULT_CHECKPOINT_MONITOR, choices=sorted(CHECKPOINT_MODES), help='Validation metric whose best value picks the best checkpoint: val/mean_pearson (mean of the finite across-dataset Pearson metrics, higher is better) or val/loss. Falls back to val/loss if the model has no such Pearson metrics. Resuming a run with a different monitor than it was trained with starts with an empty best tracker.')
     parser.add_argument('--deterministic', type=str, required=False, default='off', choices=sorted(DETERMINISTIC_MODES), help="Use deterministic torch algorithms (cuDNN deterministic, no benchmark, fixed cuBLAS workspace): 'strict' raises on operations without a deterministic implementation, 'warn' only warns about them, 'off' (default) leaves them nondeterministic. Slower. Needs --seed to be meaningful.")
