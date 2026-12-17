@@ -2,6 +2,25 @@ import gin
 import torch
 from torch import nn
 
+# A HuggingFace repo id on its own resolves to whatever `main` points at on the day of the install, so
+# two environments built from the same pinned package versions can still load different weights. These
+# are the commits the manuscript's models were trained against; pinning them makes the weights as fixed
+# as the code. Basenji2 needs no entry: basenji2-pytorch fetches it from an immutable Zenodo record and
+# verifies an md5, so its weights cannot change without the download failing.
+PRETRAINED_REVISIONS = {
+    "johahi/borzoi-replicate-0": "521db103372769581b8d1d616e6a3b496da490c5",
+    "johahi/borzoi-replicate-1": "ad05f7a1c7d5b033149e4bd68620c4b54c557b2d",
+    "johahi/borzoi-replicate-2": "871a31b59e976b17a11d1f221b0907b0c593a57a",
+    "johahi/borzoi-replicate-3": "da3b900237f3914cf36859ff455cd63f5a7ecc9c",
+    "gtca/alphagenome_pytorch": "b01c0ffa73e07c053491f3b5ea8bcf67d93b9920",
+}
+
+
+def pinned_revision(repo_id):
+    """The commit to load `repo_id` at, or 'main' for a repo this project does not pin (a local path,
+    or weights someone passes in themselves)."""
+    return PRETRAINED_REVISIONS.get(str(repo_id), "main")
+
 @gin.configurable
 @gin.register
 def basenji2_pytorch(
@@ -92,7 +111,8 @@ def borzoi_pytorch(
             x = self.get_embs_after_crop(x)
             x = self.final_joined_convs(x)
             return x
-    borzoi = Borzoi.from_pretrained(pretrained_seq_model_weights)
+    borzoi = Borzoi.from_pretrained(pretrained_seq_model_weights,
+                                    revision=pinned_revision(pretrained_seq_model_weights))
     borzoi_embedder = BorzoiEmbedder(borzoi, remove_crop=remove_crop, reinitialize=reinitialize)
 
     return borzoi_embedder
@@ -131,7 +151,10 @@ def alphagenome_pytorch(
             x = x.permute(0, 2, 1)
             embeddings = self.model.encode(
                 x,
-                organism_index=0,   # human
+                # human. A tensor rather than 0: alphagenome-pytorch indexes an embedding with this,
+                # so an int raises TypeError. One index per sample, and bitwise identical to passing 0
+                # on the versions that accept an int.
+                organism_index=torch.zeros(x.shape[0], dtype=torch.long, device=x.device),
                 resolutions=(self.resolution,),
                 channels_last=False, # return NCL: (N, 3072, L//128)
             )
@@ -143,6 +166,7 @@ def alphagenome_pytorch(
         local_path = hf_hub_download(
             repo_id="gtca/alphagenome_pytorch",
             filename=pretrained_seq_model_weights,
+            revision=pinned_revision("gtca/alphagenome_pytorch"),
         )
 
     model = AlphaGenome.from_pretrained(local_path)
