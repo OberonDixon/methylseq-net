@@ -72,6 +72,111 @@ class ConditionalBestScoreReset(Callback):
             self.checkpoint_callback.best_k_models = {}
             self.checkpoint_callback.kth_best_model_path = ""
 
+class StepPatienceEarlyStopping(Callback):
+    """
+    Stop training once the monitored validation metric has not improved for patience_steps optimizer steps.
+
+    Patience is counted in optimizer steps, not in validation checks, so that it means the same amount of training
+    whatever a config's epoch_size and validation cadence are: a config that validates every 79 steps and one that
+    validates every 313 steps both stop patience_steps after their last improvement, instead of the first one
+    stopping four times sooner. Lightning's own EarlyStopping counts checks, which is why this exists.
+
+    The monitored metric must be identical on every rank for the ranks to agree on when to stop. Both monitors are:
+    val/loss is logged with sync_dist=True, and MEAN_PEARSON_KEY is computed from statistics pooled across ranks.
+    The decision is still reduced across ranks (as any, like Lightning's EarlyStopping) so that a divergence stops
+    every rank rather than deadlocking the ones that stopped against the ones that did not.
+
+    Args:
+        monitor: the validation metric to watch, a key of CHECKPOINT_MODES; normally the same one the best-checkpoint
+            callback uses, so that training stops when the checkpoint being kept has stopped changing
+        mode: 'max' if a higher value of monitor is better, 'min' if lower is
+        patience_steps: stop when this many optimizer steps have passed since the last improvement
+        min_delta: how much better than the best score so far a score has to be to count as an improvement. 0 (the
+            default) counts any improvement, which is what the validation curves of this model want: its check-to-check
+            noise (about 0.004 in mean Pearson) is as large as the whole plateau it is being asked to detect, so a
+            min_delta big enough to ignore the noise also ignores the signal.
+        reset_on_train_start: forget the stored best score at the start of training, for the same reason
+            ConditionalBestScoreReset does it: a later training stage resumes from the best checkpoint of the previous
+            one and must not inherit its patience window.
+    """
+
+    def __init__(self, monitor, mode, patience_steps, min_delta=0.0, reset_on_train_start=False):
+        if mode not in ('min', 'max'):
+            raise ValueError(f"mode must be 'min' or 'max', got {mode!r}")
+        if patience_steps <= 0:
+            raise ValueError(f"patience_steps must be positive, got {patience_steps!r}; leave the callback out to disable early stopping")
+        if min_delta < 0:
+            raise ValueError(f"min_delta must not be negative, got {min_delta!r}")
+        self.monitor = monitor
+        self.mode = mode
+        self.patience_steps = patience_steps
+        self.min_delta = min_delta
+        self.reset_on_train_start = reset_on_train_start
+        # the best score seen so far and the optimizer step at which it was seen; the patience window runs from best_step
+        self.best_score = None
+        self.best_step = None
+
+    def _is_improvement(self, score):
+        if self.best_score is None:
+            return True
+        if self.mode == 'max':
+            return score > self.best_score + self.min_delta
+        return score < self.best_score - self.min_delta
+
+    def state_dict(self):
+        # monitor and mode are stored so that a resume cannot silently compare scores of two different metrics
+        return {
+            'best_score': self.best_score,
+            'best_step': self.best_step,
+            'monitor': self.monitor,
+            'mode': self.mode,
+        }
+
+    def load_state_dict(self, state_dict):
+        if state_dict.get('monitor') != self.monitor or state_dict.get('mode') != self.mode:
+            warnings.warn(
+                f"Early stopping resumed with monitor {self.monitor} (mode {self.mode}) but the checkpoint tracked "
+                f"{state_dict.get('monitor')} (mode {state_dict.get('mode')}); its scores are not comparable, so the "
+                "patience window starts empty."
+            )
+            return
+        self.best_score = state_dict.get('best_score')
+        self.best_step = state_dict.get('best_step')
+
+    def on_train_start(self, trainer, pl_module):
+        if self.reset_on_train_start:
+            self.best_score = None
+            self.best_step = None
+
+    def on_validation_end(self, trainer, pl_module):
+        if trainer.sanity_checking:
+            return
+        score = trainer.callback_metrics.get(self.monitor)
+        if score is None:
+            warnings.warn(
+                f"Early stopping monitors {self.monitor}, which was not logged this validation epoch "
+                f"(logged: {sorted(trainer.callback_metrics)}); the patience window did not advance."
+            )
+            return
+        score = float(score)
+        step = trainer.global_step
+        # a NaN score is not an improvement and does not reset the window: a run whose metric has gone NaN should stop
+        if not np.isnan(score) and self._is_improvement(score):
+            self.best_score, self.best_step = score, step
+        if self.best_step is None:
+            # nothing comparable has been seen yet (the first score was NaN); start the window here
+            self.best_step = step
+        steps_since_improvement = step - self.best_step
+        should_stop = steps_since_improvement >= self.patience_steps
+        should_stop = trainer.strategy.reduce_boolean_decision(should_stop, all=False)
+        if should_stop and not trainer.should_stop:
+            print(
+                f"Early stopping at optimizer step {step}: {self.monitor} has not improved for "
+                f"{steps_since_improvement} steps (patience {self.patience_steps}); best {self.best_score} at step {self.best_step}."
+            )
+        trainer.should_stop = trainer.should_stop or should_stop
+
+
 class ValidationMetricsLogger(Callback):
     def __init__(
         self,

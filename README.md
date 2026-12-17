@@ -77,8 +77,11 @@ options:
 ```
 usage: methylseqnet-train [-h] --config CONFIG [--unique-identifier UNIQUE_IDENTIFIER] [--checkpoints-dir CHECKPOINTS_DIR] [--gpus GPUS]
                           [--batch-size BATCH_SIZE] [--max-epochs MAX_EPOCHS] [--samples-per-step SAMPLES_PER_STEP]
-                          [--start-from-checkpoint START_FROM_CHECKPOINT] [--no-wandb] [--no-checkpoints] [--haplotype-metrics]
-                          [--track-gradients-for-modules TRACK_GRADIENTS_FOR_MODULES [TRACK_GRADIENTS_FOR_MODULES ...]] [--seed SEED]
+                          [--start-from-checkpoint START_FROM_CHECKPOINT] [--wandb-run-id WANDB_RUN_ID] [--no-wandb] [--no-checkpoints]
+                          [--haplotype-metrics]
+                          [--track-gradients-for-modules TRACK_GRADIENTS_FOR_MODULES [TRACK_GRADIENTS_FOR_MODULES ...]]
+                          [--checkpoint-monitor {val/loss,val/mean_pearson}] [--patience-steps PATIENCE_STEPS]
+                          [--patience-min-delta PATIENCE_MIN_DELTA] [--deterministic {off,strict,warn}] [--seed SEED]
                           [--logging-level {CRITICAL,ERROR,WARNING,INFO,DEBUG,NOTSET}]
 
 Train a ConditionedSeqNN model.
@@ -96,16 +99,37 @@ options:
   --max-epochs MAX_EPOCHS
                         Maximum number of epochs to train; this is overridden if training stages are defined in the gin config file.
   --samples-per-step SAMPLES_PER_STEP
-                        How many samples to process per optimizer step; this is used to calculation gradient accumulation steps internally. If -1,
-                        no gradient accumulation is used.
+                        How many samples to process per optimizer step; this is used to calculation gradient accumulation steps
+                        internally. If -1, no gradient accumulation is used.
   --start-from-checkpoint START_FROM_CHECKPOINT
                         Unique identifier for a checkpoint from which to restart. Hyperparameter mistmatch may cause errors.
+  --wandb-run-id WANDB_RUN_ID
+                        WandB run ID to resume. Use to continue curves from a previous run when starting from its checkpoint.
   --no-wandb            Do not save WandB logs.
   --no-checkpoints      Do not save model checkpoints.
-  --haplotype-metrics   Also log predictions, metrics and plots for two GM12878 chrX regions at the end of each validation epoch (needs
-                        methylseqnet_repro data paths). The haplo/ metrics on the phased validation data are always logged.
+  --haplotype-metrics   Also log predictions, metrics and plots for two GM12878 chrX regions at the end of each validation epoch
+                        (HaplotypedPredLogger; needs methylseqnet_repro data paths). Separate from the haplo/ metrics on the phased
+                        validation data, which are always logged.
   --track-gradients-for-modules TRACK_GRADIENTS_FOR_MODULES [TRACK_GRADIENTS_FOR_MODULES ...]
                         Log gradient norms for the parameters whose names start with each given module name (off by default).
+  --checkpoint-monitor {val/loss,val/mean_pearson}
+                        Validation metric whose best value picks the best checkpoint: val/mean_pearson (mean of the finite across-dataset
+                        Pearson metrics, higher is better) or val/loss. Falls back to val/loss if the model has no such Pearson metrics.
+                        Resuming a run with a different monitor than it was trained with starts with an empty best tracker.
+  --patience-steps PATIENCE_STEPS
+                        Stop training once the --checkpoint-monitor metric has not improved for this many optimizer steps. Counted in
+                        optimizer steps, not validation epochs, so the same value means the same amount of training whatever a config's
+                        epoch_size is; the window restarts for each training stage. 0 (the default) disables early stopping, leaving
+                        --max-epochs or the stage's 'epochs' as the only stop. Recent runs of this model peak at 4500-7000 steps with a
+                        plateau no deeper than the check-to-check noise, so 2500 is a reasonable value.
+  --patience-min-delta PATIENCE_MIN_DELTA
+                        How much better than the best score so far a score must be to count as an improvement for --patience-steps. The
+                        default of 0 counts any improvement; values above the check-to-check noise of the monitored metric cut training
+                        short.
+  --deterministic {off,strict,warn}
+                        Use deterministic torch algorithms (cuDNN deterministic, no benchmark, fixed cuBLAS workspace): 'strict' raises on
+                        operations without a deterministic implementation, 'warn' only warns about them, 'off' (default) leaves them
+                        nondeterministic. Slower. Needs --seed to be meaningful.
   --seed SEED           Random seed for reproducibility.
   --logging-level {CRITICAL,ERROR,WARNING,INFO,DEBUG,NOTSET}
                         Set the logging level

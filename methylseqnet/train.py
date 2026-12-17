@@ -14,7 +14,7 @@ from pathlib import Path
 import argparse
 from methylseqnet.dataset import MultiMethylDataset, CompositeDataset
 from methylseqnet.callbacks import CHECKPOINT_MODES, DEFAULT_CHECKPOINT_MONITOR, MEAN_PEARSON_KEY, expected_pearson_log_keys
-from methylseqnet.callbacks import ConditionalBestScoreReset, GPUMemoryLogger, CPUMemoryLogger, HaplotypedPredLogger, ValidationMetricsLogger, RepresentationVarianceExplainedByCpGLogger, HaplotypeDifferentialMetricsLogger, SubmodulesGradientNormLogger
+from methylseqnet.callbacks import ConditionalBestScoreReset, GPUMemoryLogger, CPUMemoryLogger, HaplotypedPredLogger, ValidationMetricsLogger, RepresentationVarianceExplainedByCpGLogger, HaplotypeDifferentialMetricsLogger, SubmodulesGradientNormLogger, StepPatienceEarlyStopping
 from methylseqnet.model import ConditionedSeqNN
 from methylseqnet.datamodule import MethylSeqDataModule
 from methylseqnet.reproducibility import EpochReseed
@@ -65,6 +65,8 @@ def main(
     track_gradients_for_modules = [],
     checkpoint_monitor = DEFAULT_CHECKPOINT_MONITOR,
     deterministic = 'off',
+    patience_steps = 0,
+    patience_min_delta = 0.0,
 ):
     """
     Train a ConditionedSeqNN model based on a training gin config file that specifies both architecture and training plan
@@ -91,6 +93,10 @@ def main(
         deterministic: 'off' (default), 'warn' or 'strict'. Passed to the Lightning Trainer as deterministic=False/'warn'/True, which makes torch use
             deterministic algorithms (and cuDNN deterministic, no benchmark, fixed cuBLAS workspace). 'strict' raises on operations that have no
             deterministic implementation; 'warn' only warns, so use it to find them. Deterministic algorithms can be slower.
+        patience_steps: if positive, stop training once checkpoint_monitor has not improved for this many optimizer steps. Counted in optimizer steps
+            rather than validation epochs so that the same value means the same amount of training in configs with different epoch_size. The patience
+            window is per training stage. 0 (the default) disables early stopping, leaving max_epochs or the stage's 'epochs' as the only stop.
+        patience_min_delta: how much better than the best score so far a score must be to count as an improvement for early stopping.
 
     TODO: refactor logic for resume from requeue vs starting from a possibly-differently-configured checkpoint to increase clarity and who handles what
     """
@@ -239,6 +245,8 @@ Current epoch: {current_epoch+start_checkpoint_epoch}, target epoch: {target_epo
                         track_gradients_for_modules=track_gradients_for_modules,
                         checkpoint_monitor=checkpoint_monitor,
                         random_seed=random_seed,
+                        patience_steps=patience_steps,
+                        patience_min_delta=patience_min_delta,
                     ),
                     default_root_dir=model_dir,
                     logger=logger,
@@ -274,6 +282,8 @@ Current epoch: {current_epoch+start_checkpoint_epoch}, target epoch: {target_epo
                 track_gradients_for_modules=track_gradients_for_modules,
                 checkpoint_monitor=checkpoint_monitor,
                 random_seed=random_seed,
+                patience_steps=patience_steps,
+                patience_min_delta=patience_min_delta,
             ),
             default_root_dir=model_dir,
             logger=logger,
@@ -315,6 +325,8 @@ def create_callbacks(
     track_gradients_for_modules=[],
     checkpoint_monitor=DEFAULT_CHECKPOINT_MONITOR,
     random_seed=None,
+    patience_steps=0,
+    patience_min_delta=0.0,
 ) -> list:
     """
     Create a list of callbacks for the Trainer, including checkpointing and logging.
@@ -327,6 +339,8 @@ def create_callbacks(
         track_gradients_for_modules: list of module names for which to log gradient norms
         checkpoint_monitor: validation metric whose best value picks the best checkpoint, a key of CHECKPOINT_MODES (resolve it with resolve_checkpoint_monitor first)
         random_seed: if not None, reseed the main-process random state at the start of every training epoch from (random_seed, epoch)
+        patience_steps: if positive, stop training once checkpoint_monitor has not improved for this many optimizer steps (StepPatienceEarlyStopping); 0 disables early stopping
+        patience_min_delta: how much better than the best score so far a score must be to count as an improvement for early stopping
     """
     callbacks = [GPUMemoryLogger(),ValidationMetricsLogger(),RepresentationVarianceExplainedByCpGLogger(),HaplotypeDifferentialMetricsLogger(),CPUMemoryLogger()]
     if random_seed is not None:
@@ -357,6 +371,16 @@ def create_callbacks(
             )
         # best before temp: temp-checkpoint, which continues resume from, must record the best score including this epoch
         callbacks.extend([best_val_checkpoint,temp_checkpoint,reset_best_score])
+    if patience_steps:
+        # monitors the metric that picks the best checkpoint, so training stops when the checkpoint being kept has stopped changing
+        print(f"Early stopping: stop when {checkpoint_monitor} has not improved by more than {patience_min_delta} for {patience_steps} optimizer steps.")
+        callbacks.append(StepPatienceEarlyStopping(
+            monitor=checkpoint_monitor,
+            mode=CHECKPOINT_MODES[checkpoint_monitor],
+            patience_steps=patience_steps,
+            min_delta=patience_min_delta,
+            reset_on_train_start=starting_from_best,   # a new stage starts its own patience window, as the best-score tracker does
+        ))
     if haplotype_metrics:
         try:
             from methylseqnet_repro.paths import genomes, pacbio_5mC_tracks, fiberseq_tracks, rna_tracks
@@ -398,6 +422,8 @@ def cli():
     parser.add_argument('--haplotype-metrics', action='store_true', help='Also log predictions, metrics and plots for two GM12878 chrX regions at the end of each validation epoch (HaplotypedPredLogger; needs methylseqnet_repro data paths). Separate from the haplo/ metrics on the phased validation data, which are always logged.')
     parser.add_argument('--track-gradients-for-modules', nargs='+', type=str, required=False, default=[], help='Log gradient norms for the parameters whose names start with each given module name (off by default).')
     parser.add_argument('--checkpoint-monitor', type=str, required=False, default=DEFAULT_CHECKPOINT_MONITOR, choices=sorted(CHECKPOINT_MODES), help='Validation metric whose best value picks the best checkpoint: val/mean_pearson (mean of the finite across-dataset Pearson metrics, higher is better) or val/loss. Falls back to val/loss if the model has no such Pearson metrics. Resuming a run with a different monitor than it was trained with starts with an empty best tracker.')
+    parser.add_argument('--patience-steps', type=int, required=False, default=0, help="Stop training once the --checkpoint-monitor metric has not improved for this many optimizer steps. Counted in optimizer steps, not validation epochs, so the same value means the same amount of training whatever a config's epoch_size is; the window restarts for each training stage. 0 (the default) disables early stopping, leaving --max-epochs or the stage's 'epochs' as the only stop. Recent runs of this model peak at 4500-7000 steps with a plateau no deeper than the check-to-check noise, so 2500 is a reasonable value.")
+    parser.add_argument('--patience-min-delta', type=float, required=False, default=0.0, help='How much better than the best score so far a score must be to count as an improvement for --patience-steps. The default of 0 counts any improvement; values above the check-to-check noise of the monitored metric cut training short.')
     parser.add_argument('--deterministic', type=str, required=False, default='off', choices=sorted(DETERMINISTIC_MODES), help="Use deterministic torch algorithms (cuDNN deterministic, no benchmark, fixed cuBLAS workspace): 'strict' raises on operations without a deterministic implementation, 'warn' only warns about them, 'off' (default) leaves them nondeterministic. Slower. Needs --seed to be meaningful.")
     parser.add_argument('--seed', type=int, required=False, default=(int(time.time() * 1_000_000) + os.getpid()) % (2**32), help='Random seed for reproducibility.')
     parser.add_argument(
@@ -441,6 +467,8 @@ def cli():
         track_gradients_for_modules=args.track_gradients_for_modules,
         checkpoint_monitor=args.checkpoint_monitor,
         deterministic=args.deterministic,
+        patience_steps=args.patience_steps,
+        patience_min_delta=args.patience_min_delta,
     )
 
 if __name__ == '__main__':
