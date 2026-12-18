@@ -6,24 +6,19 @@ build-backend = "setuptools.build_meta"
 name = "methylseqnet"
 version = "0.0.1"
 requires-python = ">=3.12"
-# Pinning policy: everything that decides what the model computes is pinned exactly, so a second
-# install trains the same model; everything that only reads, plots or logs keeps a floor, because
-# freezing those makes an environment harder to build, not easier to reproduce.
+# Pinned exactly where a version decides what the model computes; floors elsewhere.
 dependencies = [
-    # exact: these change the numbers
     "torch==2.6.0",
     "lightning==2.6.5",
     "gin-config==0.5.0",
     "numpy==2.5.2",
     "h5py==3.16.0",
-    # exact: the pretrained sequence encoders, their architectures and their weight loading
+    # the pretrained encoders and their weight loading
     "borzoi-pytorch==0.5.1",  # 0.4.1 gives wrong attention positions for inputs shorter than 524,288 bp
     "basenji2-pytorch==0.1.2",
-    # A bare git URL resolves to whatever HEAD is on the day of the install, so two installs are not
-    # the same package. Pinned to the commit the manuscript's runs were trained with.
     "alphagenome-pytorch==0.3.1",
     "transformers==4.57.6",   # borzoi-pytorch loads its weights through this
-    # floors: read, analyse, plot or log, and do not affect a trained model
+    # these only read, analyse, plot or log
     "biopython>=1.83",
     "scikit-learn>=1.7.2",
     "captum>=0.7.0",

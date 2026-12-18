@@ -2,11 +2,8 @@ import gin
 import torch
 from torch import nn
 
-# A HuggingFace repo id on its own resolves to whatever `main` points at on the day of the install, so
-# two environments built from the same pinned package versions can still load different weights. These
-# are the commits the manuscript's models were trained against; pinning them makes the weights as fixed
-# as the code. Basenji2 needs no entry: basenji2-pytorch fetches it from an immutable Zenodo record and
-# verifies an md5, so its weights cannot change without the download failing.
+# The commits the manuscript's models were trained against: a repo id alone resolves to whatever `main`
+# points at. Basenji2 needs no entry; basenji2-pytorch fetches it from Zenodo and verifies an md5.
 PRETRAINED_REVISIONS = {
     "johahi/borzoi-replicate-0": "521db103372769581b8d1d616e6a3b496da490c5",
     "johahi/borzoi-replicate-1": "ad05f7a1c7d5b033149e4bd68620c4b54c557b2d",
@@ -17,8 +14,7 @@ PRETRAINED_REVISIONS = {
 
 
 def pinned_revision(repo_id):
-    """The commit to load `repo_id` at, or 'main' for a repo this project does not pin (a local path,
-    or weights someone passes in themselves)."""
+    """The commit to load `repo_id` at, or 'main' for anything not pinned here."""
     return PRETRAINED_REVISIONS.get(str(repo_id), "main")
 
 @gin.configurable
@@ -151,9 +147,7 @@ def alphagenome_pytorch(
             x = x.permute(0, 2, 1)
             embeddings = self.model.encode(
                 x,
-                # human. A tensor rather than 0: alphagenome-pytorch indexes an embedding with this,
-                # so an int raises TypeError. One index per sample, and bitwise identical to passing 0
-                # on the versions that accept an int.
+                # human; a tensor because alphagenome-pytorch indexes an embedding with this.
                 organism_index=torch.zeros(x.shape[0], dtype=torch.long, device=x.device),
                 resolutions=(self.resolution,),
                 channels_last=False, # return NCL: (N, 3072, L//128)
